@@ -12,6 +12,18 @@
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="stylesheet" href="./styles.css" />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem("promptforge.state.v1");
+          var st = raw ? JSON.parse(raw) : null;
+          var mode = (st && st.settings && st.settings.theme) || "system";
+          var dark = mode === "dark" || (mode === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.dataset.theme = dark ? "dark" : "light";
+          if (st && st.settings && st.settings.palette) document.documentElement.dataset.palette = st.settings.palette;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div class="ambient-glow" aria-hidden="true"></div>

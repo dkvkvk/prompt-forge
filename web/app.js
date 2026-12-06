@@ -1265,6 +1265,8 @@ function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
   window.addEventListener("load", async () => {
     try {
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      let reloading = false;
       const reg = await navigator.serviceWorker.register("./sw.js");
       const showUpdate = (worker) => {
         const notice = $("update-notice");
@@ -1286,6 +1288,8 @@ function registerServiceWorker() {
       });
 
       navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (!hadController || reloading) return;
+        reloading = true;
         window.location.reload();
       });
     } catch {
