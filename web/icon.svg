@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="pf-bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#244b5a"/>
+      <stop offset="100%" stop-color="#152b34"/>
+    </linearGradient>
+    <linearGradient id="pf-warm" x1="36" y1="30" x2="96" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f3d6a4"/>
+      <stop offset="100%" stop-color="#b97d3b"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="30" fill="url(#pf-bg)"/>
+  <rect x="8" y="8" width="112" height="112" rx="23" stroke="rgba(255,253,249,0.16)" stroke-width="1.5"/>
+  <!-- Prompt chevrons & spark -->
+  <path d="M36 44L56 64L36 84" stroke="#f6f2ea" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M64 84H92" stroke="url(#pf-warm)" stroke-width="7.5" stroke-linecap="round"/>
+  <path d="M84 34L87.2 42.8L96 46L87.2 49.2L84 58L80.8 49.2L72 46L80.8 42.8L84 34Z" fill="url(#pf-warm)"/>
+</svg>

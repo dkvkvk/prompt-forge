@@ -1,0 +1,85 @@
+name: Deploy PromptForge Web PWA
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Check JS syntax & manifest
+        run: |
+          for f in web/*.js; do node --check "$f"; done
+          node -e "JSON.parse(require('fs').readFileSync('web/manifest.webmanifest', 'utf8'))"
+
+      - name: Run unit tests
+        run: node --test scripts/check-prompt-forge.cjs
+
+      - name: Stamp service worker revision
+        run: |
+          node -e '
+            const fs = require("fs");
+            const crypto = require("crypto");
+            const hash = crypto.createHash("sha256");
+            for (const f of fs.readdirSync("web").sort()) {
+              if (f !== "sw.js") hash.update(fs.readFileSync("web/" + f));
+            }
+            const rev = hash.digest("hex");
+            const sw = fs.readFileSync("web/sw.js", "utf8").replace("1.0.0-dev", rev);
+            fs.writeFileSync("web/sw.js", sw);
+          '
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload artifact
+        id: pages-artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: "web"
+
+      - name: Wait for the Pages artifact to become visible
+        shell: bash
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_ARTIFACT_ID: ${{ steps.pages-artifact.outputs.artifact_id }}
+        run: |
+          for attempt in {1..12}; do
+            if artifact_ids=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+              -f name=github-pages --jq '.artifacts[] | select(.expired == false) | .id') &&
+              grep -Fxq "$PAGES_ARTIFACT_ID" <<< "$artifact_ids"; then
+              echo "Pages artifact $PAGES_ARTIFACT_ID is visible."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Pages artifact $PAGES_ARTIFACT_ID did not become visible."
+          exit 1
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

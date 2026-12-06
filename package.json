@@ -1,0 +1,14 @@
+{
+  "name": "prompt-forge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "码坊 · PromptForge — Local-first developer Prompt A/B lab, code snippet vault & REST/Webhook tester PWA",
+  "scripts": {
+    "test": "node --test scripts/check-prompt-forge.cjs",
+    "check": "node -e \"const fs=require('fs'),cp=require('child_process');for(const f of fs.readdirSync('web').filter(x=>x.endsWith('.js'))){cp.execFileSync(process.execPath,['--check','web/'+f],{stdio:'inherit'});}JSON.parse(fs.readFileSync('web/manifest.webmanifest','utf8'));console.log('Syntax & manifest OK');\""
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

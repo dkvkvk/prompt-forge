@@ -1,0 +1,19 @@
+{
+  "name": "码坊 · PromptForge",
+  "short_name": "码坊",
+  "description": "Local-first developer Prompt A/B lab, code snippet vault & REST/Webhook tester.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f6f2ea",
+  "theme_color": "#244b5a",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

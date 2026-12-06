@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-palette="paper">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#244b5a" />
+    <meta
+      name="description"
+      content="码坊 · PromptForge — 本地优先的开发者 Prompt A/B 评测台、代码片段库与轻量 HTTP/Webhook 调试器。"
+    />
+    <title>码坊 · PromptForge</title>
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="ambient-glow" aria-hidden="true"></div>
+
+    <div class="shell">
+      <!-- Top Editorial Bar -->
+      <header class="topbar">
+        <div class="brand">
+          <img src="./icon.svg" alt="码坊" width="38" height="38" />
+          <div>
+            <strong>码坊</strong>
+            <span class="subtitle">PromptForge · Local Dev Lab</span>
+          </div>
+        </div>
+
+        <nav class="view-tabs" role="tablist" aria-label="工作台视图">
+          <button
+            class="view-tab"
+            type="button"
+            role="tab"
+            id="tab-lab"
+            data-view="lab"
+            aria-controls="view-lab"
+            aria-selected="true"
+          >
+            Prompt 评测台
+          </button>
+          <button
+            class="view-tab"
+            type="button"
+            role="tab"
+            id="tab-tools"
+            data-view="tools"
+            aria-controls="view-tools"
+            aria-selected="false"
+          >
+            片段与接口
+          </button>
+          <button
+            class="view-tab"
+            type="button"
+            role="tab"
+            id="tab-models"
+            data-view="models"
+            aria-controls="view-models"
+            aria-selected="false"
+          >
+            模型与备份
+          </button>
+        </nav>
+
+        <div class="topbar-actions">
+          <button
+            class="icon-btn"
+            type="button"
+            id="open-palette-btn"
+            title="快速搜索片段与命令 (Ctrl+K)"
+          >
+            <span>速查</span> <kbd>Ctrl+K</kbd>
+          </button>
+          <button
+            class="icon-btn"
+            type="button"
+            id="open-shortcuts-btn"
+            title="键盘快捷键 (?)"
+            aria-label="键盘快捷键"
+          >
+            ?
+          </button>
+          <button
+            class="icon-btn"
+            type="button"
+            id="quick-theme-btn"
+            title="切换浅色 / 深色"
+          >
+            浅色
+          </button>
+        </div>
+      </header>
+
+      <!-- VIEW 1: Prompt 评测台 -->
+      <main id="view-lab" class="stage-stack" role="tabpanel" aria-labelledby="tab-lab">
+        <section class="lab-top-grid">
+          <!-- Prompt Editor Panel -->
+          <article class="panel">
+            <div class="panel-head">
+              <div class="eyebrow-wrap">
+                <p class="eyebrow">PROMPT STUDIO</p>
+                <span class="today-chip" id="prompt-token-chip">~0 tokens</span>
+              </div>
+              <div class="row">
+                <button class="btn-quiet btn-sm" type="button" id="copy-rendered-btn">复制渲染稿</button>
+                <button class="btn-quiet btn-sm" type="button" id="copy-prompt-curl-btn">复制 cURL</button>
+                <button class="btn-secondary btn-sm" type="button" id="save-snapshot-btn">保存快照</button>
+              </div>
+            </div>
+
+            <div class="field-stack">
+              <label class="field-label">
+                <span>模板标题</span>
+                <input
+                  type="text"
+                  id="prompt-title-input"
+                  placeholder="例如：代码审阅与边界测试提示词"
+                />
+              </label>
+
+              <details class="system-details">
+                <summary>System Prompt（可选系统角色设定）</summary>
+                <textarea
+                  id="system-prompt-input"
+                  rows="2"
+                  placeholder="定义角色、语气或输出格式约束..."
+                ></textarea>
+              </details>
+
+              <label class="field-label">
+                <span class="label-between">
+                  <span>User Prompt（支持 <code>{{variable}}</code> 自动识别）</span>
+                  <span class="muted small" id="prompt-char-count">0 字符</span>
+                </span>
+                <textarea
+                  id="user-prompt-input"
+                  class="code-area"
+                  rows="7"
+                  placeholder="输入你的 Prompt，使用 {{language}} 或 {{task}} 定义动态变量..."
+                ></textarea>
+              </label>
+            </div>
+
+            <!-- Dynamic Variables -->
+            <div class="vars-section">
+              <div class="sub-head">
+                <h3 class="section-title">动态变量</h3>
+                <span class="muted small" id="vars-count-label">未检测到变量</span>
+              </div>
+              <div id="variables-grid" class="variables-grid"></div>
+            </div>
+
+            <!-- Run Controls -->
+            <div class="lab-action-bar">
+              <div class="row">
+                <button class="btn-primary" type="button" id="run-compare-btn">
+                  并排运行对比
+                </button>
+                <button class="btn-secondary" type="button" id="stop-compare-btn" hidden>
+                  停止生成
+                </button>
+              </div>
+              <label class="check-row small" title="无 API Key 时自动使用内置模拟对比，或手动开关">
+                <input type="checkbox" id="demo-mode-toggle" />
+                <span>离线模拟对比模式</span>
+              </label>
+            </div>
+          </article>
+
+          <!-- Version Snapshots & Diff Panel -->
+          <aside class="panel snapshots-panel">
+            <div class="panel-head">
+              <div>
+                <p class="eyebrow">VERSION HISTORY</p>
+                <h2 class="panel-title">版本快照</h2>
+              </div>
+              <span class="pill" id="snapshot-count-pill">1 个版本</span>
+            </div>
+
+            <form id="snapshot-form" class="inline-form">
+              <input
+                type="text"
+                id="snapshot-note-input"
+                placeholder="备注改动（如：收紧输出字数）"
+                maxlength="60"
+              />
+              <button class="btn-secondary" type="submit">存为新版</button>
+            </form>
+
+            <ul id="snapshot-list" class="item-list snapshot-list"></ul>
+
+            <div id="diff-box" class="diff-box" hidden>
+              <div class="sub-head">
+                <h3 class="section-title" id="diff-title">快照对比</h3>
+                <button class="btn-quiet btn-sm" type="button" id="close-diff-btn">收起</button>
+              </div>
+              <div id="diff-content" class="diff-content" role="region" aria-label="版本差异"></div>
+            </div>
+          </aside>
+        </section>
+
+        <!-- Side-by-Side Comparison Stage -->
+        <section class="panel compare-panel">
+          <div class="panel-head">
+            <div class="eyebrow-wrap">
+              <p class="eyebrow">SIDE-BY-SIDE A/B</p>
+              <h2 class="panel-title">多模型并排对比</h2>
+            </div>
+            <div id="model-selector-chips" class="row" role="group" aria-label="选择参与对比的模型（最多 3 个）"></div>
+          </div>
+
+          <div id="compare-grid" class="compare-grid"></div>
+        </section>
+      </main>
+
+      <!-- VIEW 2: 片段与接口 -->
+      <section id="view-tools" class="tools-grid" role="tabpanel" aria-labelledby="tab-tools" hidden>
+        <!-- Snippet Vault -->
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">SNIPPET VAULT</p>
+              <h2 class="panel-title">本地代码片段库</h2>
+            </div>
+            <button class="btn-secondary btn-sm" type="button" id="toggle-snippet-form-btn">
+              + 新增片段
+            </button>
+          </div>
+
+          <div class="snippet-toolbar">
+            <input
+              type="search"
+              id="snippet-search-input"
+              placeholder="搜索标题、标签或代码内容..."
+              aria-label="搜索代码片段"
+            />
+            <div id="snippet-category-bar" class="scene-bar" role="group" aria-label="片段分类筛选"></div>
+          </div>
+
+          <form id="snippet-form" class="editor-card" hidden>
+            <input type="hidden" id="snippet-edit-id" />
+            <div class="custom-grid">
+              <label>
+                标题
+                <input type="text" id="snippet-title-input" required placeholder="例如：查看端口占用" />
+              </label>
+              <label>
+                分类
+                <select id="snippet-category-select">
+                  <option value="Shell">Shell</option>
+                  <option value="SQL">SQL</option>
+                  <option value="Regex">Regex</option>
+                  <option value="JSON">JSON</option>
+                  <option value="JS">JS</option>
+                  <option value="HTTP">HTTP</option>
+                </select>
+              </label>
+            </div>
+            <div class="custom-grid">
+              <label>
+                标签（逗号分隔）
+                <input type="text" id="snippet-tags-input" placeholder="debug, curl, postgres" />
+              </label>
+              <label>
+                简短说明
+                <input type="text" id="snippet-note-input" placeholder="适用场景或注意事项" />
+              </label>
+            </div>
+            <label class="field-label">
+              <span>代码内容</span>
+              <textarea
+                id="snippet-code-input"
+                class="code-area"
+                rows="4"
+                required
+                placeholder="粘贴代码或命令..."
+              ></textarea>
+            </label>
+            <div class="row form-footer">
+              <button class="btn-primary btn-sm" type="submit">保存片段</button>
+              <button class="btn-quiet btn-sm" type="button" id="cancel-snippet-btn">取消</button>
+            </div>
+          </form>
+
+          <div id="snippet-list" class="snippet-list"></div>
+        </article>
+
+        <!-- Lightweight HTTP / Webhook Tester -->
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">HTTP &amp; WEBHOOK</p>
+              <h2 class="panel-title">轻量接口调试器</h2>
+            </div>
+            <button class="btn-secondary btn-sm" type="button" id="http-export-curl-btn">
+              导出 cURL
+            </button>
+          </div>
+
+          <form id="http-form" class="field-stack">
+            <div class="http-url-row">
+              <select id="http-method-select" aria-label="HTTP 方法">
+                <option value="GET">GET</option>
+                <option value="POST">POST</option>
+                <option value="PUT">PUT</option>
+                <option value="PATCH">PATCH</option>
+                <option value="DELETE">DELETE</option>
+              </select>
+              <input
+                type="text"
+                id="http-url-input"
+                placeholder="https://httpbin.org/post"
+                required
+              />
+              <button class="btn-primary" type="submit" id="http-send-btn">发送</button>
+            </div>
+
+            <label class="field-label">
+              <span>Headers (JSON)</span>
+              <textarea
+                id="http-headers-input"
+                class="code-area"
+                rows="3"
+                placeholder='{"Content-Type": "application/json"}'
+              ></textarea>
+            </label>
+
+            <label class="field-label" id="http-body-wrap">
+              <span>Request Body</span>
+              <textarea
+                id="http-body-input"
+                class="code-area"
+                rows="5"
+                placeholder='{"event": "ping"}'
+              ></textarea>
+            </label>
+          </form>
+
+          <!-- Response Viewer -->
+          <div class="response-box">
+            <div class="sub-head">
+              <div class="row">
+                <h3 class="section-title">响应结果</h3>
+                <span class="status-badge" id="http-status-badge" hidden>200 OK</span>
+                <span class="muted small" id="http-meta-label">尚未发送请求</span>
+              </div>
+              <button class="btn-quiet btn-sm" type="button" id="copy-http-body-btn" hidden>
+                复制响应
+              </button>
+            </div>
+            <pre id="http-response-body" class="code-preview">点击「发送」发起请求，或点击「导出 cURL」在终端中运行。</pre>
+          </div>
+
+          <!-- Request History -->
+          <div class="history-section">
+            <div class="sub-head">
+              <h3 class="section-title">最近请求记录</h3>
+              <button class="btn-quiet btn-sm" type="button" id="clear-http-history-btn">清空</button>
+            </div>
+            <ul id="http-history-list" class="item-list"></ul>
+          </div>
+        </article>
+      </section>
+
+      <!-- VIEW 3: 模型与备份 -->
+      <section id="view-models" class="studio-grid" role="tabpanel" aria-labelledby="tab-models" hidden>
+        <!-- Model Profiles -->
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">MODEL PROFILES</p>
+              <h2 class="panel-title">OpenAI 兼容模型配置</h2>
+            </div>
+            <button class="btn-secondary btn-sm" type="button" id="new-model-btn">+ 添加模型</button>
+          </div>
+
+          <p class="muted small privacy-note">
+            所有 API Key 仅存储在当前浏览器本地 <code>localStorage</code> 中，不会上传到任何第三方中转服务器；未填写 Key 时将自动使用离线模拟对比模式。
+          </p>
+
+          <ul id="model-profile-list" class="item-list model-profile-list"></ul>
+
+          <form id="model-form" class="editor-card">
+            <input type="hidden" id="model-edit-id" />
+            <div class="sub-head">
+              <h3 class="section-title" id="model-form-title">新增模型配置</h3>
+              <button class="btn-quiet btn-sm" type="button" id="reset-model-form-btn">重置</button>
+            </div>
+            <div class="custom-grid">
+              <label>
+                显示名称
+                <input type="text" id="model-name-input" required placeholder="例如：DeepSeek Chat" />
+              </label>
+              <label>
+                Model ID
+                <input type="text" id="model-id-input" required placeholder="deepseek-chat / gpt-4o-mini" />
+              </label>
+            </div>
+            <div class="field-stack">
+              <label class="field-label">
+                <span>Base URL（OpenAI 兼容接口地址）</span>
+                <input
+                  type="text"
+                  id="model-baseurl-input"
+                  required
+                  placeholder="https://api.openai.com/v1"
+                />
+              </label>
+              <label class="field-label">
+                <span>API Key（可选，留空走离线模拟）</span>
+                <input
+                  type="password"
+                  id="model-apikey-input"
+                  autocomplete="off"
+                  placeholder="sk-..."
+                />
+              </label>
+              <label class="slider-field">
+                <span class="label-between">
+                  <span>Temperature</span>
+                  <output id="model-temp-output">0.7</output>
+                </span>
+                <input
+                  type="range"
+                  id="model-temp-input"
+                  class="quiet-slider"
+                  min="0"
+                  max="2"
+                  step="0.1"
+                  value="0.7"
+                />
+              </label>
+            </div>
+            <div class="row form-footer">
+              <button class="btn-primary btn-sm" type="submit">保存模型</button>
+            </div>
+          </form>
+        </article>
+
+        <!-- Appearance & Backup -->
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">STUDIO &amp; VAULT</p>
+              <h2 class="panel-title">外观与加密备份</h2>
+            </div>
+          </div>
+
+          <div class="pref-block">
+            <h3 class="section-title">主题模式</h3>
+            <div class="row" id="theme-chip-group">
+              <button class="btn-chip" type="button" data-theme-choice="system" aria-pressed="true">跟随系统</button>
+              <button class="btn-chip" type="button" data-theme-choice="light" aria-pressed="false">浅色</button>
+              <button class="btn-chip" type="button" data-theme-choice="dark" aria-pressed="false">深色</button>
+            </div>
+          </div>
+
+          <div class="pref-block">
+            <h3 class="section-title">界面色系</h3>
+            <div class="row" id="palette-chip-group">
+              <button class="btn-chip" type="button" data-palette-choice="paper" aria-pressed="true">暖纸</button>
+              <button class="btn-chip" type="button" data-palette-choice="moss" aria-pressed="false">青苔</button>
+            </div>
+          </div>
+
+          <div class="pref-block divider-top">
+            <h3 class="section-title">明文 JSON 备份</h3>
+            <p class="muted small">包含 Prompt 模板、快照、代码片段库与模型配置（含本地 Key）。</p>
+            <div class="row">
+              <button class="btn-secondary btn-sm" type="button" id="export-plain-btn">导出 JSON</button>
+              <label class="btn-secondary btn-sm file-btn">
+                导入 JSON
+                <input type="file" id="import-plain-input" accept=".json,application/json" hidden />
+              </label>
+            </div>
+          </div>
+
+          <div class="pref-block divider-top">
+            <h3 class="section-title">AES-256-GCM 加密备份</h3>
+            <p class="muted small">使用浏览器原生 Web Crypto PBKDF2 + AES-256-GCM 离线加密，适合安全归档含 API Key 的配置。</p>
+            <div class="field-stack">
+              <input
+                type="password"
+                id="backup-passphrase-input"
+                placeholder="输入加密 / 解密口令（至少 4 位）"
+                autocomplete="off"
+              />
+              <div class="row">
+                <button class="btn-primary btn-sm" type="button" id="export-encrypted-btn">导出加密备份</button>
+                <label class="btn-secondary btn-sm file-btn">
+                  解密并导入
+                  <input type="file" id="import-encrypted-input" accept=".json,application/json" hidden />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="pref-block divider-top">
+            <h3 class="section-title">重置数据</h3>
+            <p class="muted small">恢复默认的 6 条开发片段与示例 Prompt 模板。</p>
+            <button class="btn-quiet btn-sm danger-text" type="button" id="reset-all-btn">
+              恢复初始默认数据
+            </button>
+          </div>
+        </article>
+      </section>
+    </div>
+
+    <!-- Command & Snippet Palette (Ctrl+K) -->
+    <dialog id="palette-modal" class="modal" aria-label="快速搜索片段与命令">
+      <div class="panel-head modal-head">
+        <h2 class="section-title">速查片段 &amp; 命令面板</h2>
+        <button class="btn-quiet btn-sm" type="button" data-close-modal>Esc</button>
+      </div>
+      <input
+        type="search"
+        id="palette-search-input"
+        placeholder="输入关键词搜索代码片段（回车直接复制）或输入命令..."
+        autocomplete="off"
+      />
+      <ul id="palette-list" class="palette-list"></ul>
+    </dialog>
+
+    <!-- Keyboard Shortcuts Modal (?) -->
+    <dialog id="shortcuts-modal" class="modal" aria-label="键盘快捷键">
+      <div class="panel-head modal-head">
+        <h2 class="section-title">键盘快捷键</h2>
+        <button class="btn-quiet btn-sm" type="button" data-close-modal>关闭</button>
+      </div>
+      <dl class="shortcuts-list">
+        <div><dt><kbd>Ctrl+K</kbd> / <kbd>⌘K</kbd></dt><dd>打开片段速查与命令面板</dd></div>
+        <div><dt><kbd>Ctrl+Enter</kbd></dt><dd>在评测台运行多模型并排对比</dd></div>
+        <div><dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>切换 评测台 / 片段与接口 / 模型与备份</dd></div>
+        <div><dt><kbd>?</kbd></dt><dd>打开或关闭快捷键说明</dd></div>
+        <div><dt><kbd>Esc</kbd></dt><dd>关闭当前弹窗</dd></div>
+      </dl>
+    </dialog>
+
+    <!-- Service Worker Update Notice -->
+    <div id="update-notice" class="update-notice" hidden>
+      <span>发现新版本码坊已就绪</span>
+      <button class="btn-primary btn-sm" type="button" id="reload-sw-btn">立即刷新</button>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
