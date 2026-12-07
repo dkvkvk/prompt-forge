@@ -1,0 +1,29 @@
+name: PromptForge CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Check JS syntax & manifest
+        run: |
+          for f in web/*.js; do node --check "$f"; done
+          node -e "JSON.parse(require('fs').readFileSync('web/manifest.webmanifest', 'utf8'))"
+
+      - name: Run unit & regression tests
+        run: node --test scripts/check-prompt-forge.cjs

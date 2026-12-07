@@ -154,7 +154,7 @@ test("AES-256-GCM encrypted backup roundtrips state and rejects wrong passphrase
   original.models[0].apiKey = "sk-local-test-999";
   original.settings.palette = "moss";
 
-  const encrypted = await store.encryptBackup(original, "my-strong-pass", 10000);
+  const encrypted = await store.encryptBackup(original, "my-strong-pass", 100000);
   const parsed = JSON.parse(encrypted);
   assert.equal(parsed.format, "aes-gcm-v1");
   assert.ok(!encrypted.includes("sk-local-test-999"), "Ciphertext must not leak plaintext API key");
@@ -170,12 +170,254 @@ test("AES-256-GCM encrypted backup roundtrips state and rejects wrong passphrase
   );
 });
 
-test("sw.js caches all web assets and keeps CI revision placeholder", () => {
+test("exportPlainBackup strips model apiKey, URL userinfo, and sensitive HTTP headers including history", async () => {
+  const { store } = await loadModules();
+  const state = store.createDefaultState();
+  state.models[0].apiKey = "sk-live-secret-key-12345";
+  state.models[0].baseUrl = "https://alice:supersecret@api.example.com/v1";
+  state.httpClient.url = "https://bob:pw123@webhook.example.com/hook";
+  state.httpClient.headersText = JSON.stringify({
+    "Content-Type": "application/json",
+    Authorization: "Bearer tok-secret-abc",
+    "X-API-Key": "key-secret-xyz",
+    "Api-Key": "ak-secret-111",
+    Cookie: "session=secret-cookie",
+    "Proxy-Authorization": "Basic c2VjcmV0",
+    "X-Auth-Token": "auth-tok-999",
+    "X-Custom-Safe": "keep-me"
+  });
+  state.httpClient.history = [
+    {
+      id: "req_1",
+      method: "POST",
+      url: "https://carol:histpass@api.example.com/events",
+      headersText: JSON.stringify({
+        Accept: "application/json",
+        authorization: "Bearer history-bearer-secret",
+        "x-api-key": "history-api-key-secret",
+        cookie: "sid=history-cookie-secret",
+        "Set-Cookie": "sid=set-cookie-secret"
+      }),
+      bodyText: '{"ok":true}',
+      status: 200,
+      latencyMs: 120,
+      time: "12:00:00"
+    }
+  ];
+
+  const plainJson = store.exportPlainBackup(state);
+
+  // Must not leak any sensitive secrets anywhere in the exported JSON
+  for (const secret of [
+    "sk-live-secret-key-12345",
+    "supersecret",
+    "pw123",
+    "histpass",
+    "tok-secret-abc",
+    "key-secret-xyz",
+    "ak-secret-111",
+    "secret-cookie",
+    "c2VjcmV0",
+    "auth-tok-999",
+    "history-bearer-secret",
+    "history-api-key-secret",
+    "history-cookie-secret",
+    "set-cookie-secret"
+  ]) {
+    assert.ok(!plainJson.includes(secret), `Plaintext backup leaked secret: ${secret}`);
+  }
+
+  const parsed = JSON.parse(plainJson);
+  assert.equal(parsed.data.models[0].apiKey, "");
+  assert.equal(parsed.data.models[0].baseUrl, "https://api.example.com/v1");
+  assert.equal(parsed.data.httpClient.url, "https://webhook.example.com/hook");
+
+  const exportedHeaders = JSON.parse(parsed.data.httpClient.headersText);
+  assert.equal(exportedHeaders["Content-Type"], "application/json");
+  assert.equal(exportedHeaders["X-Custom-Safe"], "keep-me");
+  assert.equal(exportedHeaders.Authorization, undefined);
+
+  const histHeaders = JSON.parse(parsed.data.httpClient.history[0].headersText);
+  assert.equal(histHeaders.Accept, "application/json");
+  assert.equal(histHeaders.authorization, undefined);
+  assert.equal(parsed.data.httpClient.history[0].url, "https://api.example.com/events");
+
+  // Original live state must remain unmutated
+  assert.equal(state.models[0].apiKey, "sk-live-secret-key-12345");
+});
+
+test("validateBackupPayload and importPlainBackup reject corrupted or invalid payloads", async () => {
+  const { store } = await loadModules();
+
+  assert.equal(store.validateBackupPayload(null).ok, false);
+  assert.equal(store.validateBackupPayload([]).ok, false);
+  assert.equal(store.validateBackupPayload({}).ok, false);
+  assert.equal(store.validateBackupPayload({ format: "aes-gcm-v1", data: {} }).ok, false);
+
+  const badVersion = store.createDefaultState();
+  badVersion.schemaVersion = 99;
+  assert.equal(store.validateBackupPayload(badVersion).ok, false);
+
+  const emptyModels = store.createDefaultState();
+  emptyModels.models = [];
+  assert.equal(store.validateBackupPayload(emptyModels).ok, false);
+
+  const badSnippets = store.createDefaultState();
+  badSnippets.snippets = "not-an-array";
+  assert.equal(store.validateBackupPayload(badSnippets).ok, false);
+
+  assert.throws(() => store.importPlainBackup("{not valid json"), /JSON/);
+  assert.throws(() => store.importPlainBackup(JSON.stringify({ hello: "world" })), /promptLab/);
+  assert.throws(
+    () => store.importPlainBackup(JSON.stringify({ format: "plain-v1", data: { promptLab: {}, models: [], snippets: [] } })),
+    /模型配置/
+  );
+});
+
+test("encryptBackup enforces passphrase >= 8, decryptBackup keeps legacy passphrase compatibility & checks PBKDF2 bounds", async () => {
+  const { store } = await loadModules();
+  const state = store.createDefaultState();
+
+  // New encrypt rejects passphrases shorter than 8 characters
+  await assert.rejects(
+    () => store.encryptBackup(state, "short7!", 100000),
+    /至少需要 8 个字符/
+  );
+
+  // New encrypt rejects out-of-bounds iterations
+  await assert.rejects(
+    () => store.encryptBackup(state, "long-enough-pass", 50000),
+    /PBKDF2 迭代次数/
+  );
+  await assert.rejects(
+    () => store.encryptBackup(state, "long-enough-pass", 900000),
+    /PBKDF2 迭代次数/
+  );
+
+  // Simulate an older backup created with a 4-character passphrase and valid 120000 iterations
+  const legacyPass = "1234";
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const keyMaterial = await globalThis.crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(legacyPass),
+    "PBKDF2",
+    false,
+    ["deriveKey"]
+  );
+  const key = await globalThis.crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 120000, hash: "SHA-256" },
+    keyMaterial,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt"]
+  );
+  const cipherBuf = await globalThis.crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(JSON.stringify(state))
+  );
+  const toB64 = (u8) => Buffer.from(u8).toString("base64");
+  const legacyPayload = {
+    app: "PromptForge",
+    format: "aes-gcm-v1",
+    kdf: "PBKDF2-SHA256",
+    iterations: 120000,
+    salt: toB64(salt),
+    iv: toB64(iv),
+    ciphertext: toB64(new Uint8Array(cipherBuf))
+  };
+
+  // Legacy short passphrase must still decrypt cleanly
+  const restored = await store.decryptBackup(JSON.stringify(legacyPayload), legacyPass);
+  assert.equal(restored.promptLab.title, state.promptLab.title);
+
+  // Out-of-bounds PBKDF2 iterations must be rejected on decrypt
+  await assert.rejects(
+    () => store.decryptBackup(JSON.stringify({ ...legacyPayload, iterations: 1000 }), legacyPass),
+    /PBKDF2 迭代次数超出安全范围/
+  );
+  await assert.rejects(
+    () => store.decryptBackup(JSON.stringify({ ...legacyPayload, iterations: 1000000 }), legacyPass),
+    /PBKDF2 迭代次数超出安全范围/
+  );
+
+  // Invalid salt or iv byte lengths must be rejected on decrypt
+  await assert.rejects(
+    () => store.decryptBackup(JSON.stringify({ ...legacyPayload, salt: toB64(new Uint8Array(8)) }), legacyPass),
+    /salt 需 16 字节/
+  );
+  await assert.rejects(
+    () => store.decryptBackup(JSON.stringify({ ...legacyPayload, iv: toB64(new Uint8Array(16)) }), legacyPass),
+    /iv 需 12 字节/
+  );
+});
+
+test("saveState handles QuotaExceededError and detects cross-tab _rev conflicts", async () => {
+  const { store } = await loadModules();
+  const backing = new Map();
+  const mockStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v))
+  };
+
+  // Tab A loads and saves twice
+  const tabA = store.createDefaultState();
+  const res1 = store.saveState(tabA, mockStorage);
+  assert.deepEqual(res1, { ok: true, rev: 1 });
+  assert.equal(tabA._rev, 1);
+
+  // Tab B loads at rev 1
+  const tabB = store.loadState(mockStorage);
+  assert.equal(tabB._rev, 1);
+
+  // Tab A saves again -> rev 2
+  tabA.promptLab.title = "Tab A update";
+  const res2 = store.saveState(tabA, mockStorage);
+  assert.deepEqual(res2, { ok: true, rev: 2 });
+
+  // Tab B (still at rev 1) tries to save -> must detect cross-tab conflict
+  tabB.promptLab.title = "Tab B stale write";
+  const conflictRes = store.saveState(tabB, mockStorage);
+  assert.equal(conflictRes.ok, false);
+  assert.equal(conflictRes.conflict, true);
+  assert.equal(conflictRes.localRev, 1);
+  assert.equal(conflictRes.remoteRev, 2);
+  // Stored data must remain Tab A's version
+  assert.equal(store.loadState(mockStorage).promptLab.title, "Tab A update");
+
+  // Explicit force override succeeds and advances _rev monotonically
+  const forcedRes = store.saveState(tabB, mockStorage, { force: true });
+  assert.deepEqual(forcedRes, { ok: true, rev: 3 });
+  assert.equal(store.loadState(mockStorage).promptLab.title, "Tab B stale write");
+
+  // QuotaExceededError handling
+  const quotaStorage = {
+    getItem: () => null,
+    setItem: () => {
+      const err = new Error("Storage quota exceeded");
+      err.name = "QuotaExceededError";
+      throw err;
+    }
+  };
+  const stateForQuota = store.createDefaultState();
+  const quotaRes = store.saveState(stateForQuota, quotaStorage);
+  assert.equal(quotaRes.ok, false);
+  assert.equal(quotaRes.quotaExceeded, true);
+  assert.equal(quotaRes.conflict, false);
+  assert.equal(stateForQuota._rev, 0, "_rev must not advance when setItem fails");
+});
+
+test("sw.js caches all web assets, keeps CI revision placeholder, and avoids forced skipWaiting on install", () => {
   const swSource = fs.readFileSync(path.join(WEB_DIR, "sw.js"), "utf8");
   assert.ok(
     swSource.includes('CACHE_REVISION = "1.0.0-dev"'),
     "sw.js must contain 1.0.0-dev placeholder for CI cache busting"
   );
+
+  const installBlock = swSource.match(/addEventListener\("install"[\s\S]*?\}\);/);
+  assert.ok(installBlock && !installBlock[0].includes("skipWaiting"), "sw.js must not force skipWaiting during install");
+  assert.ok(swSource.includes('type === "SKIP_WAITING"'), "sw.js must wait for explicit SKIP_WAITING message");
 
   const webFiles = fs
     .readdirSync(WEB_DIR)

@@ -478,7 +478,7 @@
 
           <div class="pref-block divider-top">
             <h3 class="section-title">明文 JSON 备份</h3>
-            <p class="muted small">包含 Prompt 模板、快照、代码片段库与模型配置（含本地 Key）。</p>
+            <p class="muted small">包含 Prompt 模板、快照、代码片段库与模型配置（默认自动剥离 API Key 与敏感请求头）。</p>
             <div class="row">
               <button class="btn-secondary btn-sm" type="button" id="export-plain-btn">导出 JSON</button>
               <label class="btn-secondary btn-sm file-btn">
@@ -495,7 +495,7 @@
               <input
                 type="password"
                 id="backup-passphrase-input"
-                placeholder="输入加密 / 解密口令（至少 4 位）"
+                placeholder="输入加密 / 解密口令（加密至少 8 位）"
                 autocomplete="off"
               />
               <div class="row">

@@ -5,6 +5,66 @@
 
 export const STORAGE_KEY = "promptforge.state.v1";
 export const SNIPPET_CATEGORIES = ["Shell", "SQL", "Regex", "JSON", "JS", "HTTP"];
+export const MIN_PASSPHRASE_LENGTH = 8;
+export const MIN_PBKDF2_ITERATIONS = 100000;
+export const MAX_PBKDF2_ITERATIONS = 600000;
+export const DEFAULT_PBKDF2_ITERATIONS = 120000;
+
+const SENSITIVE_HEADER_NAMES = new Set([
+  "authorization",
+  "x-api-key",
+  "api-key",
+  "cookie",
+  "set-cookie",
+  "proxy-authorization",
+  "x-auth-token"
+]);
+
+const ALLOWED_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function sanitizeUrlCredentials(rawUrl) {
+  const str = String(rawUrl || "");
+  if (!str) return "";
+  try {
+    const parsed = new URL(str);
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+      return parsed.toString().replace(/\/$/, str.endsWith("/") ? "/" : "");
+    }
+    return str;
+  } catch {
+    return str.replace(/^(https?:\/\/)([^/@\s]+@)/i, "$1");
+  }
+}
+
+function sanitizeHeadersText(headersText) {
+  const raw = String(headersText || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = JSON.parse(raw);
+    if (!isPlainObject(parsed)) return "{}";
+    const cleaned = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (DANGEROUS_KEYS.has(key)) continue;
+      if (SENSITIVE_HEADER_NAMES.has(key.trim().toLowerCase())) continue;
+      cleaned[key] = val;
+    }
+    return JSON.stringify(cleaned, null, 2);
+  } catch {
+    // Non-JSON headers text: strip if it appears to contain any sensitive header keyword
+    const lower = raw.toLowerCase();
+    for (const name of SENSITIVE_HEADER_NAMES) {
+      if (lower.includes(name)) return "{}";
+    }
+    return raw;
+  }
+}
 
 export function createDefaultModels() {
   return [
@@ -110,6 +170,7 @@ export function createDefaultState() {
 
   return {
     schemaVersion: 1,
+    _rev: 0,
     settings: {
       theme: "system", // "system" | "light" | "dark"
       palette: "paper", // "paper" | "moss"
@@ -170,9 +231,56 @@ export function createDefaultState() {
   };
 }
 
+function normalizeVariables(rawVars, fallbackVars) {
+  if (!isPlainObject(rawVars)) return { ...fallbackVars };
+  const clean = {};
+  for (const [k, v] of Object.entries(rawVars)) {
+    if (DANGEROUS_KEYS.has(k)) continue;
+    clean[String(k)] = v == null ? "" : String(v);
+  }
+  return clean;
+}
+
+function normalizeSnapshots(rawSnapshots, fallbackSnapshots) {
+  if (!Array.isArray(rawSnapshots)) return fallbackSnapshots;
+  return rawSnapshots
+    .filter((s) => isPlainObject(s))
+    .map((s, idx) => {
+      const version = Number.isInteger(Number(s.version)) && Number(s.version) > 0 ? Number(s.version) : idx + 1;
+      return {
+        id: String(s.id || `snap_${idx + 1}`),
+        version,
+        label: String(s.label || `v${version}`),
+        note: String(s.note || ""),
+        title: String(s.title || "未命名 Prompt"),
+        systemPrompt: String(s.systemPrompt || ""),
+        userPrompt: String(s.userPrompt || ""),
+        variables: normalizeVariables(s.variables, {}),
+        createdAt: String(s.createdAt || "")
+      };
+    });
+}
+
+function normalizeHttpHistory(rawHistory) {
+  if (!Array.isArray(rawHistory)) return [];
+  return rawHistory
+    .filter((h) => isPlainObject(h))
+    .slice(0, 20)
+    .map((h, idx) => ({
+      id: String(h.id || `req_${idx + 1}`),
+      method: ALLOWED_HTTP_METHODS.has(h.method) ? h.method : "GET",
+      url: String(h.url || ""),
+      headersText: String(h.headersText || ""),
+      bodyText: String(h.bodyText || ""),
+      status: Number.isFinite(Number(h.status)) ? Math.max(0, Math.round(Number(h.status))) : 0,
+      latencyMs: Number.isFinite(Number(h.latencyMs)) ? Math.max(0, Math.round(Number(h.latencyMs))) : 0,
+      time: String(h.time || "")
+    }));
+}
+
 export function normalizeState(raw) {
   const base = createDefaultState();
-  if (!raw || typeof raw !== "object") return base;
+  if (!isPlainObject(raw)) return base;
 
   const settings = {
     theme: ["system", "light", "dark"].includes(raw.settings?.theme) ? raw.settings.theme : base.settings.theme,
@@ -181,17 +289,20 @@ export function normalizeState(raw) {
   };
 
   const models = Array.isArray(raw.models) && raw.models.length > 0
-    ? raw.models.map((m, idx) => ({
-        id: String(m.id || `model_${idx + 1}`),
-        name: String(m.name || `模型 ${idx + 1}`),
-        baseUrl: String(m.baseUrl || "https://api.openai.com/v1"),
-        modelId: String(m.modelId || "gpt-4o-mini"),
-        apiKey: String(m.apiKey || ""),
-        temperature: Number.isFinite(Number(m.temperature)) ? Math.min(2, Math.max(0, Number(m.temperature))) : 0.7
-      }))
+    ? raw.models
+        .filter((m) => isPlainObject(m))
+        .map((m, idx) => ({
+          id: String(m.id || `model_${idx + 1}`),
+          name: String(m.name || `模型 ${idx + 1}`),
+          baseUrl: String(m.baseUrl || "https://api.openai.com/v1"),
+          modelId: String(m.modelId || "gpt-4o-mini"),
+          apiKey: String(m.apiKey || ""),
+          temperature: Number.isFinite(Number(m.temperature)) ? Math.min(2, Math.max(0, Number(m.temperature))) : 0.7
+        }))
     : base.models;
+  const safeModels = models.length > 0 ? models : base.models;
 
-  const validModelIds = new Set(models.map((m) => m.id));
+  const validModelIds = new Set(safeModels.map((m) => m.id));
   const rawSelected = Array.isArray(raw.promptLab?.selectedModelIds)
     ? raw.promptLab.selectedModelIds.filter((id) => validModelIds.has(id))
     : [];
@@ -200,40 +311,43 @@ export function normalizeState(raw) {
     title: typeof raw.promptLab?.title === "string" ? raw.promptLab.title : base.promptLab.title,
     systemPrompt: typeof raw.promptLab?.systemPrompt === "string" ? raw.promptLab.systemPrompt : base.promptLab.systemPrompt,
     userPrompt: typeof raw.promptLab?.userPrompt === "string" ? raw.promptLab.userPrompt : base.promptLab.userPrompt,
-    variables: raw.promptLab?.variables && typeof raw.promptLab.variables === "object"
-      ? { ...raw.promptLab.variables }
-      : base.promptLab.variables,
-    selectedModelIds: rawSelected.length > 0 ? rawSelected.slice(0, 3) : models.slice(0, 2).map((m) => m.id),
-    snapshots: Array.isArray(raw.promptLab?.snapshots) ? raw.promptLab.snapshots : base.promptLab.snapshots
+    variables: normalizeVariables(raw.promptLab?.variables, base.promptLab.variables),
+    selectedModelIds: rawSelected.length > 0 ? rawSelected.slice(0, 3) : safeModels.slice(0, 2).map((m) => m.id),
+    snapshots: normalizeSnapshots(raw.promptLab?.snapshots, base.promptLab.snapshots)
   };
 
   const snippets = Array.isArray(raw.snippets)
-    ? raw.snippets.map((s, idx) => ({
-        id: String(s.id || `snip_${idx + 1}`),
-        title: String(s.title || "未命名片段"),
-        category: SNIPPET_CATEGORIES.includes(s.category) ? s.category : "JS",
-        tags: Array.isArray(s.tags) ? s.tags.map((t) => String(t).trim()).filter(Boolean) : [],
-        note: String(s.note || ""),
-        code: String(s.code || ""),
-        updatedAt: String(s.updatedAt || new Date().toISOString())
-      }))
+    ? raw.snippets
+        .filter((s) => isPlainObject(s))
+        .map((s, idx) => ({
+          id: String(s.id || `snip_${idx + 1}`),
+          title: String(s.title || "未命名片段"),
+          category: SNIPPET_CATEGORIES.includes(s.category) ? s.category : "JS",
+          tags: Array.isArray(s.tags) ? s.tags.map((t) => String(t).trim()).filter(Boolean) : [],
+          note: String(s.note || ""),
+          code: String(s.code || ""),
+          updatedAt: String(s.updatedAt || new Date().toISOString())
+        }))
     : base.snippets;
 
   const httpClient = {
-    method: ["GET", "POST", "PUT", "PATCH", "DELETE"].includes(raw.httpClient?.method)
+    method: ALLOWED_HTTP_METHODS.has(raw.httpClient?.method)
       ? raw.httpClient.method
       : base.httpClient.method,
     url: typeof raw.httpClient?.url === "string" ? raw.httpClient.url : base.httpClient.url,
     headersText: typeof raw.httpClient?.headersText === "string" ? raw.httpClient.headersText : base.httpClient.headersText,
     bodyText: typeof raw.httpClient?.bodyText === "string" ? raw.httpClient.bodyText : base.httpClient.bodyText,
-    history: Array.isArray(raw.httpClient?.history) ? raw.httpClient.history.slice(0, 20) : []
+    history: normalizeHttpHistory(raw.httpClient?.history)
   };
+
+  const rev = Number.isInteger(raw._rev) && raw._rev >= 0 ? raw._rev : 0;
 
   return {
     schemaVersion: 1,
+    _rev: rev,
     settings,
     promptLab,
-    models,
+    models: safeModels,
     snippets,
     httpClient
   };
@@ -249,12 +363,60 @@ export function loadState(storage = globalThis.localStorage) {
   }
 }
 
-export function saveState(state, storage = globalThis.localStorage) {
+export function saveState(state, storage = globalThis.localStorage, options = {}) {
+  if (!storage || typeof storage.setItem !== "function") {
+    return { ok: false, error: "当前环境不支持本地存储", conflict: false };
+  }
+  const currentRev = Number.isInteger(state?._rev) && state._rev >= 0 ? state._rev : 0;
+  let storedRev = 0;
+  let hasStored = false;
+
   try {
-    storage?.setItem(STORAGE_KEY, JSON.stringify(state));
-    return true;
+    const existingRaw = typeof storage.getItem === "function" ? storage.getItem(STORAGE_KEY) : null;
+    if (existingRaw) {
+      hasStored = true;
+      const existing = JSON.parse(existingRaw);
+      if (Number.isInteger(existing?._rev) && existing._rev >= 0) {
+        storedRev = existing._rev;
+      }
+    }
   } catch {
-    return false;
+    // Ignore corrupted existing storage when reading revision
+  }
+
+  if (!options.force && hasStored && storedRev > currentRev) {
+    return {
+      ok: false,
+      error: "检测到其他标签页已更新数据（版本冲突）",
+      conflict: true,
+      localRev: currentRev,
+      remoteRev: storedRev
+    };
+  }
+
+  const nextRev = Math.max(currentRev, storedRev) + 1;
+  const payload = { ...state, _rev: nextRev };
+
+  try {
+    storage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    if (state && typeof state === "object") {
+      state._rev = nextRev;
+    }
+    return { ok: true, rev: nextRev };
+  } catch (err) {
+    const isQuota =
+      err?.name === "QuotaExceededError" ||
+      err?.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+      err?.code === 22 ||
+      err?.code === 1014;
+    return {
+      ok: false,
+      error: isQuota
+        ? "本地存储空间不足（QuotaExceededError）"
+        : err?.message || "保存到本地存储失败",
+      quotaExceeded: isQuota,
+      conflict: false
+    };
   }
 }
 
@@ -282,13 +444,135 @@ export function searchSnippets(snippets, query = "", category = "ALL") {
   });
 }
 
+/**
+ * Validate a parsed backup object (either plain-v1 envelope or raw state).
+ * Returns { ok: true, state, summary } or { ok: false, error }.
+ */
+export function validateBackupPayload(raw) {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: "备份文件内容必须是 JSON 对象" };
+  }
+
+  let data = raw;
+  if ("format" in raw) {
+    if (raw.format !== "plain-v1") {
+      return { ok: false, error: `不支持的明文备份格式：${String(raw.format)}` };
+    }
+    if (raw.app !== undefined && raw.app !== "PromptForge") {
+      return { ok: false, error: "不是有效的 PromptForge 备份文件" };
+    }
+    if (!isPlainObject(raw.data)) {
+      return { ok: false, error: "备份文件缺少有效的 data 字段" };
+    }
+    data = raw.data;
+  }
+
+  if (data.schemaVersion !== undefined && data.schemaVersion !== 1) {
+    return { ok: false, error: `不支持的备份架构版本：v${String(data.schemaVersion)}` };
+  }
+
+  if (!isPlainObject(data.promptLab)) {
+    return { ok: false, error: "备份文件缺少有效的 promptLab 数据" };
+  }
+  if (data.promptLab.title !== undefined && typeof data.promptLab.title !== "string") {
+    return { ok: false, error: "备份文件 promptLab.title 字段类型无效" };
+  }
+  if (data.promptLab.systemPrompt !== undefined && typeof data.promptLab.systemPrompt !== "string") {
+    return { ok: false, error: "备份文件 promptLab.systemPrompt 字段类型无效" };
+  }
+  if (data.promptLab.userPrompt !== undefined && typeof data.promptLab.userPrompt !== "string") {
+    return { ok: false, error: "备份文件 promptLab.userPrompt 字段类型无效" };
+  }
+  if (data.promptLab.snapshots !== undefined) {
+    if (!Array.isArray(data.promptLab.snapshots) || !data.promptLab.snapshots.every((s) => isPlainObject(s))) {
+      return { ok: false, error: "备份文件 promptLab.snapshots 格式无效" };
+    }
+  }
+
+  if (!Array.isArray(data.models) || data.models.length === 0) {
+    return { ok: false, error: "备份文件缺少有效的模型配置列表" };
+  }
+  for (const m of data.models) {
+    if (!isPlainObject(m)) {
+      return { ok: false, error: "备份文件包含无效的模型配置项" };
+    }
+    if ((m.name !== undefined && typeof m.name !== "string") || (m.modelId !== undefined && typeof m.modelId !== "string")) {
+      return { ok: false, error: "备份文件模型配置字段类型无效" };
+    }
+    if (m.baseUrl !== undefined && typeof m.baseUrl !== "string") {
+      return { ok: false, error: "备份文件模型 baseUrl 字段类型无效" };
+    }
+  }
+
+  if (!Array.isArray(data.snippets)) {
+    return { ok: false, error: "备份文件缺少有效的代码片段列表" };
+  }
+  for (const s of data.snippets) {
+    if (!isPlainObject(s)) {
+      return { ok: false, error: "备份文件包含无效的代码片段项" };
+    }
+    if ((s.title !== undefined && typeof s.title !== "string") || (s.code !== undefined && typeof s.code !== "string")) {
+      return { ok: false, error: "备份文件代码片段字段类型无效" };
+    }
+  }
+
+  if (data.httpClient !== undefined) {
+    if (!isPlainObject(data.httpClient)) {
+      return { ok: false, error: "备份文件 httpClient 字段格式无效" };
+    }
+    if (data.httpClient.history !== undefined) {
+      if (!Array.isArray(data.httpClient.history) || !data.httpClient.history.every((h) => isPlainObject(h))) {
+        return { ok: false, error: "备份文件 httpClient.history 格式无效" };
+      }
+    }
+  }
+
+  const normalized = normalizeState(data);
+  return {
+    ok: true,
+    state: normalized,
+    summary: {
+      models: normalized.models.length,
+      snippets: normalized.snippets.length,
+      snapshots: normalized.promptLab.snapshots.length
+    }
+  };
+}
+
+/**
+ * Export plaintext JSON backup with all sensitive credentials stripped by default:
+ * - model apiKey cleared
+ * - URL userinfo credentials stripped
+ * - sensitive HTTP headers removed from headersText and history
+ */
 export function exportPlainBackup(state) {
+  const normalized = normalizeState(state);
+  const sanitized = {
+    ...normalized,
+    models: normalized.models.map((m) => ({
+      ...m,
+      apiKey: "",
+      baseUrl: sanitizeUrlCredentials(m.baseUrl)
+    })),
+    httpClient: {
+      ...normalized.httpClient,
+      url: sanitizeUrlCredentials(normalized.httpClient.url),
+      headersText: sanitizeHeadersText(normalized.httpClient.headersText),
+      history: (normalized.httpClient.history || []).map((item) => ({
+        ...item,
+        url: sanitizeUrlCredentials(item.url),
+        headersText: sanitizeHeadersText(item.headersText)
+      }))
+    }
+  };
+
   return JSON.stringify(
     {
       app: "PromptForge",
       format: "plain-v1",
+      credentialsStripped: true,
       exportedAt: new Date().toISOString(),
-      data: state
+      data: sanitized
     },
     null,
     2
@@ -296,14 +580,17 @@ export function exportPlainBackup(state) {
 }
 
 export function importPlainBackup(jsonText) {
-  const parsed = JSON.parse(jsonText);
-  if (parsed && parsed.format === "plain-v1" && parsed.data) {
-    return normalizeState(parsed.data);
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    throw new Error("无效的 JSON 文件，解析失败");
   }
-  if (parsed && parsed.promptLab && parsed.snippets) {
-    return normalizeState(parsed);
+  const result = validateBackupPayload(parsed);
+  if (!result.ok) {
+    throw new Error(result.error || "无效的 PromptForge 明文备份文件");
   }
-  throw new Error("无效的 PromptForge 明文备份文件");
+  return result.state;
 }
 
 function bytesToBase64(bytes) {
@@ -315,6 +602,9 @@ function bytesToBase64(bytes) {
 }
 
 function base64ToBytes(b64) {
+  if (typeof b64 !== "string" || !b64) {
+    throw new Error("无效的 Base64 编码");
+  }
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -353,13 +643,17 @@ async function deriveAesKey(passphrase, saltBytes, iterations, usages) {
 /**
  * Encrypt state JSON using PBKDF2-SHA256 + AES-256-GCM.
  */
-export async function encryptBackup(state, passphrase, iterations = 120000) {
-  if (!passphrase || passphrase.length < 4) {
-    throw new Error("加密口令至少需要 4 个字符");
+export async function encryptBackup(state, passphrase, iterations = DEFAULT_PBKDF2_ITERATIONS) {
+  if (typeof passphrase !== "string" || passphrase.length < MIN_PASSPHRASE_LENGTH) {
+    throw new Error(`加密口令至少需要 ${MIN_PASSPHRASE_LENGTH} 个字符`);
+  }
+  const iter = Number(iterations);
+  if (!Number.isInteger(iter) || iter < MIN_PBKDF2_ITERATIONS || iter > MAX_PBKDF2_ITERATIONS) {
+    throw new Error(`PBKDF2 迭代次数需在 ${MIN_PBKDF2_ITERATIONS} 到 ${MAX_PBKDF2_ITERATIONS} 之间`);
   }
   const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey(passphrase, salt, iterations, ["encrypt"]);
+  const key = await deriveAesKey(passphrase, salt, iter, ["encrypt"]);
   const plaintext = new TextEncoder().encode(JSON.stringify(state));
   const cipherBuffer = await globalThis.crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
@@ -372,7 +666,7 @@ export async function encryptBackup(state, passphrase, iterations = 120000) {
       app: "PromptForge",
       format: "aes-gcm-v1",
       kdf: "PBKDF2-SHA256",
-      iterations,
+      iterations: iter,
       salt: bytesToBase64(salt),
       iv: bytesToBase64(iv),
       ciphertext: bytesToBase64(new Uint8Array(cipherBuffer)),
@@ -385,30 +679,67 @@ export async function encryptBackup(state, passphrase, iterations = 120000) {
 
 /**
  * Decrypt an AES-256-GCM encrypted backup file back into normalized state.
+ * Remains compatible with older backups using any non-empty passphrase,
+ * while enforcing safe PBKDF2 iteration bounds and salt/iv byte lengths.
  */
 export async function decryptBackup(payloadText, passphrase) {
-  if (!passphrase) {
+  if (typeof passphrase !== "string" || passphrase.length === 0) {
     throw new Error("请输入解密口令");
   }
-  const parsed = typeof payloadText === "string" ? JSON.parse(payloadText) : payloadText;
-  if (!parsed || parsed.format !== "aes-gcm-v1" || !parsed.salt || !parsed.iv || !parsed.ciphertext) {
+  let parsed;
+  try {
+    parsed = typeof payloadText === "string" ? JSON.parse(payloadText) : payloadText;
+  } catch {
     throw new Error("不是有效的 PromptForge 加密备份文件");
   }
-  const salt = base64ToBytes(parsed.salt);
-  const iv = base64ToBytes(parsed.iv);
-  const cipherBytes = base64ToBytes(parsed.ciphertext);
-  const iterations = Number(parsed.iterations) || 120000;
+  if (!isPlainObject(parsed) || parsed.format !== "aes-gcm-v1" || typeof parsed.salt !== "string" || typeof parsed.iv !== "string" || typeof parsed.ciphertext !== "string") {
+    throw new Error("不是有效的 PromptForge 加密备份文件");
+  }
+
+  const iterations = Number(parsed.iterations);
+  if (!Number.isInteger(iterations) || iterations < MIN_PBKDF2_ITERATIONS || iterations > MAX_PBKDF2_ITERATIONS) {
+    throw new Error(`加密备份的 PBKDF2 迭代次数超出安全范围（需在 ${MIN_PBKDF2_ITERATIONS} 到 ${MAX_PBKDF2_ITERATIONS} 之间）`);
+  }
+
+  let salt;
+  let iv;
+  let cipherBytes;
+  try {
+    salt = base64ToBytes(parsed.salt);
+    iv = base64ToBytes(parsed.iv);
+    cipherBytes = base64ToBytes(parsed.ciphertext);
+  } catch {
+    throw new Error("加密备份数据编码损坏");
+  }
+
+  if (salt.length !== 16 || iv.length !== 12 || cipherBytes.length === 0) {
+    throw new Error("加密备份参数无效（salt 需 16 字节，iv 需 12 字节）");
+  }
+
   const key = await deriveAesKey(passphrase, salt, iterations, ["decrypt"]);
 
+  let plainJson;
   try {
     const plainBuffer = await globalThis.crypto.subtle.decrypt(
       { name: "AES-GCM", iv },
       key,
       cipherBytes
     );
-    const json = new TextDecoder().decode(plainBuffer);
-    return normalizeState(JSON.parse(json));
+    plainJson = new TextDecoder().decode(plainBuffer);
   } catch {
     throw new Error("解密失败：口令错误或备份文件已损坏");
   }
+
+  let decryptedObj;
+  try {
+    decryptedObj = JSON.parse(plainJson);
+  } catch {
+    throw new Error("解密后的备份数据格式损坏");
+  }
+
+  const validation = validateBackupPayload(decryptedObj);
+  if (!validation.ok) {
+    throw new Error(`解密后的备份校验失败：${validation.error}`);
+  }
+  return validation.state;
 }

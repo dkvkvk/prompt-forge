@@ -1,5 +1,6 @@
 import {
   SNIPPET_CATEGORIES,
+  STORAGE_KEY,
   createDefaultState,
   decryptBackup,
   encryptBackup,
@@ -35,10 +36,24 @@ let paletteItems = [];
 let paletteSelectedIndex = 0;
 let toastTimer = null;
 
+const MAX_BACKUP_FILE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_DIFF_TYPES = new Set(["same", "add", "del"]);
+const ALLOWED_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+
 const $ = (id) => document.getElementById(id);
 
-function persist() {
-  saveState(state);
+function persist(options = {}) {
+  const res = saveState(state, globalThis.localStorage, options);
+  if (!res.ok) {
+    if (res.conflict) {
+      showToast("检测到其他标签页已修改数据，为防止覆盖已暂停保存，请刷新页面同步");
+    } else if (res.quotaExceeded) {
+      showToast("本地存储空间不足（QuotaExceededError），请导出备份或清理历史记录");
+    } else {
+      showToast(`保存失败：${res.error || "未知错误"}`);
+    }
+  }
+  return res;
 }
 
 function showToast(message) {
@@ -86,7 +101,13 @@ function escapeHtml(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatTemp(value) {
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.min(2, Math.max(0, num)).toFixed(1) : "0.7";
 }
 
 /* ==================== Theme & Palette ==================== */
@@ -190,12 +211,13 @@ function renderSnapshots() {
     .slice()
     .reverse()
     .map((snap) => {
-      const dateStr = snap.createdAt ? snap.createdAt.slice(5, 16).replace("T", " ") : "";
+      const dateStr = snap.createdAt ? String(snap.createdAt).slice(5, 16).replace("T", " ") : "";
+      const charCount = String(snap.userPrompt || "").length;
       return `
         <li class="item-row">
           <div class="item-main">
             <span class="item-title">${escapeHtml(snap.label)} · ${escapeHtml(snap.note || snap.title)}</span>
-            <span class="item-meta">${escapeHtml(dateStr)} · ${snap.userPrompt.length} 字符</span>
+            <span class="item-meta">${escapeHtml(dateStr)} · ${charCount} 字符</span>
           </div>
           <div class="row">
             <button class="btn-quiet btn-sm" type="button" data-snap-diff="${escapeHtml(snap.id)}">对比</button>
@@ -215,8 +237,9 @@ function showSnapshotDiff(snapId) {
   $("diff-title").textContent = `${snap.label} → 当前编辑稿`;
   $("diff-content").innerHTML = lines
     .map((line) => {
-      const prefix = line.type === "add" ? "+ " : line.type === "del" ? "- " : "  ";
-      return `<div class="diff-line ${line.type}">${escapeHtml(prefix + line.text)}</div>`;
+      const safeType = ALLOWED_DIFF_TYPES.has(line.type) ? line.type : "same";
+      const prefix = safeType === "add" ? "+ " : safeType === "del" ? "- " : "  ";
+      return `<div class="diff-line ${safeType}">${escapeHtml(prefix + line.text)}</div>`;
     })
     .join("");
   $("diff-box").hidden = false;
@@ -227,7 +250,7 @@ function renderModelSelectorChips() {
   const selected = new Set(state.promptLab.selectedModelIds);
   container.innerHTML = state.models
     .map((m) => {
-      const isOn = selected.has(m.id);
+      const isOn = selected.has(m.id) ? "true" : "false";
       return `
         <button
           class="btn-chip"
@@ -286,25 +309,25 @@ function renderCompareCards() {
         ? res.error
         : res.text || "正在等待首个 Token…";
 
-      const latency = res?.latencyMs != null ? `${res.latencyMs} ms` : "-- ms";
-      const chars = res?.chars != null ? `${res.chars} 字` : "-- 字";
-      const tokens = res?.tokens != null ? `~${res.tokens} tok` : "-- tok";
+      const latency = res?.latencyMs != null && Number.isFinite(Number(res.latencyMs)) ? `${Math.round(Number(res.latencyMs))} ms` : "-- ms";
+      const chars = res?.chars != null && Number.isFinite(Number(res.chars)) ? `${Math.round(Number(res.chars))} 字` : "-- 字";
+      const tokens = res?.tokens != null && Number.isFinite(Number(res.tokens)) ? `~${Math.round(Number(res.tokens))} tok` : "-- tok";
 
       return `
         <article class="${cardClass}" data-compare-card="${escapeHtml(model.id)}">
           <div class="compare-head">
             <div class="compare-model-name">
               <span>${escapeHtml(model.name)}</span>
-              <span class="tag-chip">T=${Number(model.temperature).toFixed(1)}</span>
+              <span class="tag-chip">T=${formatTemp(model.temperature)}</span>
             </div>
             ${badgeHtml}
           </div>
           <pre class="${bodyClass}">${escapeHtml(bodyContent)}</pre>
           <div class="compare-footer">
             <div class="metrics-row">
-              <span>${latency}</span>
-              <span>${chars}</span>
-              <span>${tokens}</span>
+              <span>${escapeHtml(latency)}</span>
+              <span>${escapeHtml(chars)}</span>
+              <span>${escapeHtml(tokens)}</span>
             </div>
             <button class="btn-quiet btn-sm" type="button" data-copy-output="${escapeHtml(model.id)}" ${
               res?.text ? "" : "disabled"
@@ -460,9 +483,10 @@ function renderSnippetCategories() {
   const cats = ["ALL", ...SNIPPET_CATEGORIES];
   bar.innerHTML = cats
     .map((cat) => {
-      const label = cat === "ALL" ? "全部" : cat;
-      const pressed = activeSnippetCategory === cat;
-      return `<button class="btn-chip" type="button" data-snip-cat="${cat}" aria-pressed="${pressed}">${label}</button>`;
+      const safeCat = cat === "ALL" || SNIPPET_CATEGORIES.includes(cat) ? cat : "ALL";
+      const label = safeCat === "ALL" ? "全部" : safeCat;
+      const pressed = activeSnippetCategory === safeCat ? "true" : "false";
+      return `<button class="btn-chip" type="button" data-snip-cat="${escapeHtml(safeCat)}" aria-pressed="${pressed}">${escapeHtml(label)}</button>`;
     })
     .join("");
 }
@@ -479,6 +503,7 @@ function renderSnippets() {
 
   container.innerHTML = list
     .map((snip) => {
+      const safeCategory = SNIPPET_CATEGORIES.includes(snip.category) ? snip.category : "JS";
       const tagsHtml = (snip.tags || [])
         .map((tag) => `<span class="tag-chip">#${escapeHtml(tag)}</span>`)
         .join("");
@@ -489,7 +514,7 @@ function renderSnippets() {
               <h3 class="snippet-title">${escapeHtml(snip.title)}</h3>
               ${snip.note ? `<p class="snippet-note">${escapeHtml(snip.note)}</p>` : ""}
             </div>
-            <span class="pill">${escapeHtml(snip.category)}</span>
+            <span class="pill">${escapeHtml(safeCategory)}</span>
           </div>
           ${tagsHtml ? `<div class="snippet-tags">${tagsHtml}</div>` : ""}
           <pre class="code-preview"><code>${escapeHtml(snip.code)}</code></pre>
@@ -548,15 +573,19 @@ function renderHttpHistory() {
 
   list.innerHTML = history
     .map((item) => {
-      const badgeClass = item.status >= 200 && item.status < 300 ? "ok" : item.status ? "error" : "";
+      const safeMethod = ALLOWED_HTTP_METHODS.has(item.method) ? item.method : "GET";
+      const statusNum = Number(item.status);
+      const statusText = Number.isFinite(statusNum) && statusNum > 0 ? String(Math.round(statusNum)) : "ERR";
+      const latencyNum = Number(item.latencyMs);
+      const latencyText = Number.isFinite(latencyNum) && latencyNum >= 0 ? String(Math.round(latencyNum)) : "0";
       return `
         <li class="item-row">
           <div class="item-main">
             <div class="row">
-              <span class="method-pill">${escapeHtml(item.method)}</span>
+              <span class="method-pill">${escapeHtml(safeMethod)}</span>
               <span class="item-title">${escapeHtml(item.url)}</span>
             </div>
-            <span class="item-meta">${item.status || "ERR"} · ${item.latencyMs} ms · ${escapeHtml(item.time)}</span>
+            <span class="item-meta">${escapeHtml(statusText)} · ${escapeHtml(latencyText)} ms · ${escapeHtml(item.time)}</span>
           </div>
           <button class="btn-quiet btn-sm" type="button" data-load-history="${escapeHtml(item.id)}">载入</button>
         </li>
@@ -644,7 +673,7 @@ function renderModelProfiles() {
         <li class="item-row">
           <div class="item-main">
             <span class="item-title">${escapeHtml(m.name)} <span class="tag-chip">${escapeHtml(m.modelId)}</span></span>
-            <span class="item-meta">${escapeHtml(m.baseUrl)} · T=${Number(m.temperature).toFixed(1)} · ${
+            <span class="item-meta">${escapeHtml(m.baseUrl)} · T=${formatTemp(m.temperature)} · ${
               hasKey ? "已配 Key" : "离线模拟"
             }</span>
           </div>
@@ -1128,19 +1157,41 @@ function bindEvents() {
   });
 
   // Backups
+  const confirmBackupImport = (imported) => {
+    const modelCount = imported.models?.length ?? 0;
+    const snippetCount = imported.snippets?.length ?? 0;
+    const snapshotCount = imported.promptLab?.snapshots?.length ?? 0;
+    return window.confirm(
+      `确认导入此备份并覆盖当前工作区？\n\n` +
+        `• 模型配置：${modelCount} 个\n` +
+        `• 代码片段：${snippetCount} 条\n` +
+        `• Prompt 快照：${snapshotCount} 个`
+    );
+  };
+
   $("export-plain-btn").addEventListener("click", () => {
     const stamp = new Date().toISOString().slice(0, 10);
     downloadFile(`prompt-forge-backup-${stamp}.json`, exportPlainBackup(state));
-    showToast("已导出明文 JSON 备份");
+    showToast("已导出明文 JSON 备份（已自动剥离 API Key 与敏感请求头）");
   });
 
   $("import-plain-input").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
+      if (file.size > MAX_BACKUP_FILE_BYTES) {
+        showToast("备份文件超过 5MB 上限，已拒绝导入");
+        return;
+      }
       const text = await file.text();
-      state = importPlainBackup(text);
-      persist();
+      const imported = importPlainBackup(text);
+      if (!confirmBackupImport(imported)) {
+        showToast("已取消导入");
+        return;
+      }
+      state = imported;
+      compareResults.clear();
+      persist({ force: true });
       hydrateAll();
       showToast("已导入明文备份");
     } catch (err) {
@@ -1151,7 +1202,8 @@ function bindEvents() {
   });
 
   $("export-encrypted-btn").addEventListener("click", async () => {
-    const pass = $("backup-passphrase-input").value;
+    const passInput = $("backup-passphrase-input");
+    const pass = passInput.value;
     try {
       const encrypted = await encryptBackup(state, pass);
       const stamp = new Date().toISOString().slice(0, 10);
@@ -1159,22 +1211,36 @@ function bindEvents() {
       showToast("已导出 AES-256-GCM 加密备份");
     } catch (err) {
       showToast(err.message || "加密失败");
+    } finally {
+      passInput.value = "";
     }
   });
 
   $("import-encrypted-input").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const pass = $("backup-passphrase-input").value;
+    const passInput = $("backup-passphrase-input");
+    const pass = passInput.value;
     try {
+      if (file.size > MAX_BACKUP_FILE_BYTES) {
+        showToast("备份文件超过 5MB 上限，已拒绝导入");
+        return;
+      }
       const text = await file.text();
-      state = await decryptBackup(text, pass);
-      persist();
+      const imported = await decryptBackup(text, pass);
+      if (!confirmBackupImport(imported)) {
+        showToast("已取消导入");
+        return;
+      }
+      state = imported;
+      compareResults.clear();
+      persist({ force: true });
       hydrateAll();
       showToast("解密并恢复备份成功");
     } catch (err) {
       showToast(err.message || "解密失败");
     } finally {
+      passInput.value = "";
       e.target.value = "";
     }
   });
@@ -1182,9 +1248,24 @@ function bindEvents() {
   $("reset-all-btn").addEventListener("click", () => {
     state = createDefaultState();
     compareResults.clear();
-    persist();
+    persist({ force: true });
     hydrateAll();
     showToast("已恢复初始默认数据");
+  });
+
+  // Cross-tab storage sync notification
+  window.addEventListener("storage", (event) => {
+    if (event.key !== STORAGE_KEY) return;
+    let remoteRev = null;
+    try {
+      const parsed = event.newValue ? JSON.parse(event.newValue) : null;
+      if (Number.isInteger(parsed?._rev)) remoteRev = parsed._rev;
+    } catch {
+      // Ignore malformed external storage value
+    }
+    if (remoteRev === null || remoteRev > (state._rev || 0)) {
+      showToast("检测到其他标签页已修改 PromptForge 数据，建议刷新页面同步");
+    }
   });
 
   // Command Palette Interactions
@@ -1267,11 +1348,21 @@ function registerServiceWorker() {
     try {
       const hadController = Boolean(navigator.serviceWorker.controller);
       let reloading = false;
+      let pendingSwReload = false;
       const reg = await navigator.serviceWorker.register("./sw.js");
       const showUpdate = (worker) => {
         const notice = $("update-notice");
         notice.hidden = false;
         $("reload-sw-btn").onclick = () => {
+          if (activeAbortController) {
+            showToast("当前正在流式生成中，请先停止或等待完成后再刷新更新");
+            return;
+          }
+          if (pendingSwReload) {
+            reloading = true;
+            window.location.reload();
+            return;
+          }
           worker.postMessage({ type: "SKIP_WAITING" });
         };
       };
@@ -1289,6 +1380,12 @@ function registerServiceWorker() {
 
       navigator.serviceWorker.addEventListener("controllerchange", () => {
         if (!hadController || reloading) return;
+        if (activeAbortController) {
+          pendingSwReload = true;
+          $("update-notice").hidden = false;
+          showToast("新版本已就绪，请等待当前流式生成结束后点击「立即刷新」");
+          return;
+        }
         reloading = true;
         window.location.reload();
       });
