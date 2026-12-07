@@ -1,20 +1,30 @@
 import {
+  HTTP_ENV_KEYS,
+  MAX_BACKUP_BYTES,
   SNIPPET_CATEGORIES,
   STORAGE_KEY,
   createDefaultState,
+  createPromptTemplate,
   decryptBackup,
+  deletePromptTemplate,
+  duplicatePromptTemplate,
   encryptBackup,
   exportPlainBackup,
   importPlainBackup,
   loadState,
   saveState,
-  searchSnippets
+  searchSnippets,
+  switchPromptTemplate,
+  syncActiveTemplate
 } from "./store.js";
 import {
   computeLineDiff,
   createSnapshot,
   estimateTokens,
+  exportEvalReportMarkdown,
   extractVariables,
+  isLocalEndpoint,
+  parseHttpUrl,
   renderTemplate,
   runOfflineDemoComparison,
   runOpenAICompatibleRequest
@@ -23,27 +33,35 @@ import {
   buildChatCompletionCurl,
   buildCurlCommand,
   executeHttpRequest,
+  formatJsonText,
+  interpolateEnv,
   parseHeadersJson
 } from "./http-utils.js";
 
 let state = loadState();
+let storageConflict = false;
 let activeView = "lab";
 let activeSnippetCategory = "ALL";
 let compareResults = new Map();
+let compareRatings = new Map();
+let compareWinnerId = null;
 let activeAbortController = null;
 let lastHttpResponseText = "";
 let paletteItems = [];
 let paletteSelectedIndex = 0;
 let toastTimer = null;
 
-const MAX_BACKUP_FILE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_DIFF_TYPES = new Set(["same", "add", "del"]);
 const ALLOWED_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+const ALLOWED_VIEWS = new Set(["lab", "tools", "models"]);
+const ENV_LABELS = { dev: "Dev", staging: "Staging", prod: "Prod" };
 
 const $ = (id) => document.getElementById(id);
 
-function persist(options = {}) {
-  const res = saveState(state, globalThis.localStorage, options);
+function persist(nextState = state) {
+  const res = saveState(nextState, undefined, { conflict: storageConflict });
+  if (res.ok) state = nextState;
+  if (res.conflict) storageConflict = true;
   if (!res.ok) {
     if (res.conflict) {
       showToast("检测到其他标签页已修改数据，为防止覆盖已暂停保存，请刷新页面同步");
@@ -86,8 +104,8 @@ async function copyText(text, successMsg = "已复制到剪贴板") {
   }
 }
 
-function downloadFile(filename, content) {
-  const blob = new Blob([content], { type: "application/json;charset=utf-8" });
+function downloadFile(filename, content, mimeType = "application/json;charset=utf-8") {
+  const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -143,19 +161,46 @@ systemDarkQuery?.addEventListener?.("change", () => {
 });
 
 /* ==================== View Tabs ==================== */
-function switchView(view) {
-  activeView = view;
+function getViewFromHash() {
+  const hash = String(window.location.hash || "").replace(/^#/, "").trim().toLowerCase();
+  return ALLOWED_VIEWS.has(hash) ? hash : "lab";
+}
+
+function switchView(view, { updateHash = true } = {}) {
+  const safeView = ALLOWED_VIEWS.has(view) ? view : "lab";
+  activeView = safeView;
   const map = { lab: "view-lab", tools: "view-tools", models: "view-models" };
   document.querySelectorAll(".view-tab").forEach((tab) => {
-    const isSelected = tab.dataset.view === view;
+    const isSelected = tab.dataset.view === safeView;
     tab.setAttribute("aria-selected", String(isSelected));
   });
   for (const [key, panelId] of Object.entries(map)) {
-    $(panelId).hidden = key !== view;
+    $(panelId).hidden = key !== safeView;
+  }
+  if (updateHash && window.location.hash !== `#${safeView}`) {
+    try {
+      window.history.replaceState(null, "", `#${safeView}`);
+    } catch {
+      // Ignore history errors in restricted contexts
+    }
   }
 }
 
 /* ==================== Prompt Lab ==================== */
+function renderTemplateSelector() {
+  const select = $("prompt-template-select");
+  const templates = state.promptLab.templates || [];
+  select.innerHTML = templates
+    .map(
+      (tpl) =>
+        `<option value="${escapeHtml(tpl.id)}"${tpl.id === state.promptLab.activeTemplateId ? " selected" : ""}>${escapeHtml(
+          tpl.title || "未命名模板"
+        )}</option>`
+    )
+    .join("");
+  select.value = state.promptLab.activeTemplateId;
+  $("delete-template-btn").disabled = templates.length <= 1;
+}
 function getRenderedPrompts() {
   const { systemPrompt, userPrompt, variables } = state.promptLab;
   return {
@@ -278,11 +323,16 @@ function renderCompareCards() {
   grid.innerHTML = models
     .map((model) => {
       const res = compareResults.get(model.id);
-      const cardClass = res?.statusState === "running"
-        ? "compare-card streaming"
-        : res?.ok
-        ? "compare-card ok"
-        : "compare-card";
+      const isWinner = compareWinnerId === model.id;
+      const rating = compareRatings.get(model.id) || 0;
+      const hasOutput = Boolean(res?.text);
+      const cardClass = [
+        "compare-card",
+        res?.statusState === "running" ? "streaming" : res?.ok ? "ok" : "",
+        isWinner ? "winner" : ""
+      ]
+        .filter(Boolean)
+        .join(" ");
 
       let badgeHtml = `<span class="status-badge">就绪</span>`;
       if (res?.statusState === "running") {
@@ -313,16 +363,43 @@ function renderCompareCards() {
       const chars = res?.chars != null && Number.isFinite(Number(res.chars)) ? `${Math.round(Number(res.chars))} 字` : "-- 字";
       const tokens = res?.tokens != null && Number.isFinite(Number(res.tokens)) ? `~${Math.round(Number(res.tokens))} tok` : "-- tok";
 
+      const starsHtml = [1, 2, 3, 4, 5]
+        .map(
+          (score) =>
+            `<button class="star-btn ${score <= rating ? "active" : ""}" type="button" data-rate-model="${escapeHtml(
+              model.id
+            )}" data-rate-score="${score}" aria-label="给 ${escapeHtml(model.name)} 打 ${score} 星" ${
+              hasOutput ? "" : "disabled"
+            }>★</button>`
+        )
+        .join("");
+
       return `
         <article class="${cardClass}" data-compare-card="${escapeHtml(model.id)}">
           <div class="compare-head">
             <div class="compare-model-name">
               <span>${escapeHtml(model.name)}</span>
               <span class="tag-chip">T=${formatTemp(model.temperature)}</span>
+              ${isWinner ? `<span class="winner-badge">🏆 胜出</span>` : ""}
             </div>
             ${badgeHtml}
           </div>
           <pre class="${bodyClass}">${escapeHtml(bodyContent)}</pre>
+          <div class="compare-eval-bar">
+            <div class="star-rating" role="group" aria-label="${escapeHtml(model.name)} 评分">
+              ${starsHtml}
+              <span class="star-score-label">${rating ? `${rating}/5` : "评分"}</span>
+            </div>
+            <button
+              class="btn-chip winner-toggle-btn"
+              type="button"
+              data-winner-model="${escapeHtml(model.id)}"
+              aria-pressed="${isWinner ? "true" : "false"}"
+              ${hasOutput ? "" : "disabled"}
+            >
+              ${isWinner ? "🏆 已胜出" : "设为胜出"}
+            </button>
+          </div>
           <div class="compare-footer">
             <div class="metrics-row">
               <span>${escapeHtml(latency)}</span>
@@ -330,7 +407,7 @@ function renderCompareCards() {
               <span>${escapeHtml(tokens)}</span>
             </div>
             <button class="btn-quiet btn-sm" type="button" data-copy-output="${escapeHtml(model.id)}" ${
-              res?.text ? "" : "disabled"
+              hasOutput ? "" : "disabled"
             }>复制</button>
           </div>
         </article>
@@ -354,10 +431,17 @@ function updateSingleCompareCard(modelId) {
   }
 }
 
+function clearComparison() {
+  activeAbortController?.abort();
+  activeAbortController = null;
+  compareResults.clear();
+  compareRatings.clear();
+  compareWinnerId = null;
+  $("run-compare-btn").disabled = false;
+  $("stop-compare-btn").hidden = true;
+}
+
 async function runParallelCompare() {
-  if (activeAbortController) {
-    activeAbortController.abort();
-  }
   const models = getSelectedModels();
   if (models.length === 0) {
     showToast("请先至少选择一个模型");
@@ -370,8 +454,12 @@ async function runParallelCompare() {
     return;
   }
 
-  activeAbortController = new AbortController();
-  const { signal } = activeAbortController;
+  activeAbortController?.abort();
+  const controller = new AbortController();
+  activeAbortController = controller;
+  const { signal } = controller;
+  compareRatings.clear();
+  compareWinnerId = null;
   $("run-compare-btn").disabled = true;
   $("stop-compare-btn").hidden = false;
 
@@ -392,8 +480,7 @@ async function runParallelCompare() {
   const liveModels = [];
 
   for (const m of models) {
-    const isLocalEndpoint = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(m.baseUrl || "");
-    if (forceDemo || (!m.apiKey?.trim() && !isLocalEndpoint)) {
+    if (forceDemo || (!m.apiKey?.trim() && !isLocalEndpoint(m.baseUrl))) {
       demoModels.push(m);
     } else {
       liveModels.push(m);
@@ -411,6 +498,7 @@ async function runParallelCompare() {
         delayMs: 22,
         signal,
         onChunk: (modelId, fullText) => {
+          if (activeAbortController !== controller) return;
           compareResults.set(modelId, {
             statusState: "running",
             mode: "demo",
@@ -422,6 +510,7 @@ async function runParallelCompare() {
           updateSingleCompareCard(modelId);
         }
       }).then((results) => {
+          if (activeAbortController !== controller) return;
         for (const r of results) {
           compareResults.set(r.modelId, { ...r, statusState: "done" });
         }
@@ -437,6 +526,7 @@ async function runParallelCompare() {
         userPrompt: rendered.user,
         signal,
         onChunk: (fullText) => {
+          if (activeAbortController !== controller) return;
           compareResults.set(model.id, {
             statusState: "running",
             mode: "live",
@@ -448,16 +538,22 @@ async function runParallelCompare() {
           updateSingleCompareCard(model.id);
         }
       }).then((res) => {
+          if (activeAbortController !== controller) return;
         compareResults.set(model.id, { ...res, modelId: model.id, statusState: "done" });
       })
     );
   }
 
-  await Promise.all(tasks);
+  await Promise.allSettled(tasks);
+  if (activeAbortController !== controller) return;
   activeAbortController = null;
   $("run-compare-btn").disabled = false;
   $("stop-compare-btn").hidden = true;
   renderCompareCards();
+  if (signal.aborted) {
+    showToast("已停止并排对比");
+    return;
+  }
   showToast(
     demoModels.length === models.length
       ? `已完成 ${models.length} 个模型的离线模拟对比`
@@ -466,6 +562,7 @@ async function runParallelCompare() {
 }
 
 function hydratePromptLab() {
+  renderTemplateSelector();
   $("prompt-title-input").value = state.promptLab.title;
   $("system-prompt-input").value = state.promptLab.systemPrompt;
   $("user-prompt-input").value = state.promptLab.userPrompt;
@@ -548,11 +645,47 @@ function openSnippetForm(snippet = null) {
 }
 
 /* ==================== HTTP / Webhook Tester ==================== */
+function getActiveHttpEnvVars() {
+  const activeKey = HTTP_ENV_KEYS.includes(state.httpClient.activeEnv) ? state.httpClient.activeEnv : "dev";
+  return state.httpClient.environments?.[activeKey] || {};
+}
+
+function renderHttpEnvBar() {
+  const activeKey = HTTP_ENV_KEYS.includes(state.httpClient.activeEnv) ? state.httpClient.activeEnv : "dev";
+  document.querySelectorAll("[data-http-env]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.httpEnv === activeKey));
+  });
+
+  const envVars = getActiveHttpEnvVars();
+  const entries = Object.entries(envVars);
+  const label = ENV_LABELS[activeKey] || activeKey;
+  $("http-env-summary").innerHTML = `环境变量（${escapeHtml(label)} · ${entries.length} 项 · 支持 <code>{{VAR}}</code> 插值）`;
+
+  const list = $("http-env-vars-list");
+  if (entries.length === 0) {
+    list.innerHTML = `<p class="muted small">当前环境暂无变量，可在下方添加。</p>`;
+    return;
+  }
+
+  list.innerHTML = entries
+    .map(
+      ([key, val]) => `
+        <div class="env-var-row">
+          <span class="var-tag" title="${escapeHtml(key)}">{{${escapeHtml(key)}}}</span>
+          <input type="text" data-env-var-key="${escapeHtml(key)}" value="${escapeHtml(val)}" placeholder="填写 ${escapeHtml(key)}..." />
+          <button class="btn-quiet btn-sm danger-text" type="button" data-delete-env-var="${escapeHtml(key)}" aria-label="删除环境变量 ${escapeHtml(key)}">×</button>
+        </div>
+      `
+    )
+    .join("");
+}
+
 function hydrateHttpClient() {
   $("http-method-select").value = state.httpClient.method;
   $("http-url-input").value = state.httpClient.url;
   $("http-headers-input").value = state.httpClient.headersText;
   $("http-body-input").value = state.httpClient.bodyText;
+  renderHttpEnvBar();
   updateHttpBodyVisibility();
   renderHttpHistory();
 }
@@ -597,20 +730,29 @@ function renderHttpHistory() {
 async function handleHttpSend(event) {
   event.preventDefault();
   const method = $("http-method-select").value;
-  const url = $("http-url-input").value.trim();
+  const rawUrl = $("http-url-input").value.trim();
   const headersRaw = $("http-headers-input").value;
-  const body = $("http-body-input").value;
+  const bodyRaw = $("http-body-input").value;
+  const envVars = getActiveHttpEnvVars();
 
-  const parsedHeaders = parseHeadersJson(headersRaw);
+  const resolvedUrlInput = interpolateEnv(rawUrl, envVars);
+  const resolvedHeadersRaw = interpolateEnv(headersRaw, envVars);
+  const resolvedBody = interpolateEnv(bodyRaw, envVars);
+
+  let url;
+  try { url = parseHttpUrl(resolvedUrlInput).href; }
+  catch (error) { showToast(error.message); return; }
+
+  const parsedHeaders = parseHeadersJson(resolvedHeadersRaw);
   if (!parsedHeaders.ok) {
     showToast(parsedHeaders.error);
     return;
   }
 
   state.httpClient.method = method;
-  state.httpClient.url = url;
+  state.httpClient.url = rawUrl;
   state.httpClient.headersText = headersRaw;
-  state.httpClient.bodyText = body;
+  state.httpClient.bodyText = bodyRaw;
   persist();
 
   const sendBtn = $("http-send-btn");
@@ -622,7 +764,7 @@ async function handleHttpSend(event) {
     method,
     url,
     headers: parsedHeaders.headers,
-    body
+    body: resolvedBody
   });
 
   sendBtn.disabled = false;
@@ -642,9 +784,9 @@ async function handleHttpSend(event) {
     {
       id: `req_${Date.now().toString(36)}`,
       method,
-      url,
+      url: rawUrl,
       headersText: headersRaw,
-      bodyText: body,
+      bodyText: bodyRaw,
       status: res.status,
       latencyMs: res.latencyMs,
       time: new Date().toTimeString().slice(0, 8)
@@ -821,15 +963,65 @@ function bindEvents() {
     });
   });
 
+  // Multi-Template Selector
+  $("prompt-template-select").addEventListener("change", (e) => {
+    const switched = switchPromptTemplate(state.promptLab, e.target.value);
+    if (!switched) return;
+    persist();
+    $("diff-box").hidden = true;
+    hydratePromptLab();
+    showToast(`已切换模板：${switched.title}`);
+  });
+
+  $("new-template-btn").addEventListener("click", () => {
+    const created = createPromptTemplate(state.promptLab);
+    if (!persist().ok) return;
+    $("diff-box").hidden = true;
+    hydratePromptLab();
+    $("prompt-title-input").focus();
+    $("prompt-title-input").select();
+    showToast(`已新建模板：${created.title}`);
+  });
+
+  $("duplicate-template-btn").addEventListener("click", () => {
+    const cloned = duplicatePromptTemplate(state.promptLab, state.promptLab.activeTemplateId);
+    if (!cloned || !persist().ok) return;
+    $("diff-box").hidden = true;
+    hydratePromptLab();
+    showToast(`已复制模板：${cloned.title}`);
+  });
+
+  $("delete-template-btn").addEventListener("click", () => {
+    if ((state.promptLab.templates || []).length <= 1) {
+      showToast("至少保留 1 个 Prompt 模板");
+      return;
+    }
+    const currentTitle = state.promptLab.title || "当前模板";
+    if (!window.confirm(`确定删除模板「${currentTitle}」及其版本快照吗？`)) return;
+    const res = deletePromptTemplate(state.promptLab, state.promptLab.activeTemplateId);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    if (!persist().ok) return;
+    $("diff-box").hidden = true;
+    hydratePromptLab();
+    showToast(`已删除模板：${currentTitle}`);
+  });
+
   // Prompt Editor
   $("prompt-title-input").addEventListener("input", (e) => {
     state.promptLab.title = e.target.value;
+    syncActiveTemplate(state.promptLab);
+    const activeOpt = $("prompt-template-select").selectedOptions?.[0];
+    if (activeOpt) activeOpt.textContent = e.target.value || "未命名模板";
     persist();
   });
 
   const handlePromptChange = () => {
     state.promptLab.systemPrompt = $("system-prompt-input").value;
     state.promptLab.userPrompt = $("user-prompt-input").value;
+    syncActiveTemplate(state.promptLab);
     persist();
     renderVariablesGrid();
     updatePromptStats();
@@ -841,6 +1033,7 @@ function bindEvents() {
     const varName = e.target?.dataset?.varName;
     if (!varName) return;
     state.promptLab.variables[varName] = e.target.value;
+    syncActiveTemplate(state.promptLab);
     persist();
     updatePromptStats();
   });
@@ -859,19 +1052,24 @@ function bindEvents() {
   $("copy-prompt-curl-btn").addEventListener("click", () => {
     const rendered = getRenderedPrompts();
     const model = getSelectedModels()[0] || state.models[0];
-    const curl = buildChatCompletionCurl({
-      model,
-      systemPrompt: rendered.system,
-      userPrompt: rendered.user,
-      includeKey: false
-    });
-    copyText(curl, `已复制 ${model.name} 的 cURL 命令`);
+    try {
+      const curl = buildChatCompletionCurl({
+        model,
+        systemPrompt: rendered.system,
+        userPrompt: rendered.user,
+        includeKey: false
+      });
+      copyText(curl, `已复制 ${model.name} 的 cURL 命令`);
+    } catch (error) {
+      showToast(error.message);
+    }
   });
 
   const saveCurrentSnapshot = (note = "") => {
     const snap = createSnapshot(state.promptLab, note);
     state.promptLab.snapshots.push(snap);
-    persist();
+    syncActiveTemplate(state.promptLab);
+    if (!persist().ok) return;
     renderSnapshots();
     showToast(`已保存版本快照 ${snap.label}`);
   };
@@ -898,11 +1096,13 @@ function bindEvents() {
       state.promptLab.systemPrompt = snap.systemPrompt;
       state.promptLab.userPrompt = snap.userPrompt;
       state.promptLab.variables = { ...(snap.variables || {}) };
-      persist();
+      syncActiveTemplate(state.promptLab);
+      if (!persist().ok) return;
       hydratePromptLab();
       showToast(`已恢复到 ${snap.label}`);
     } else if (deleteId) {
       state.promptLab.snapshots = state.promptLab.snapshots.filter((s) => s.id !== deleteId);
+      syncActiveTemplate(state.promptLab);
       persist();
       renderSnapshots();
       $("diff-box").hidden = true;
@@ -941,11 +1141,58 @@ function bindEvents() {
   $("run-compare-btn").addEventListener("click", runParallelCompare);
   $("stop-compare-btn").addEventListener("click", () => activeAbortController?.abort());
 
+  $("export-eval-md-btn").addEventListener("click", () => {
+    const models = getSelectedModels();
+    const hasAnyResult = models.some((m) => compareResults.has(m.id));
+    if (!hasAnyResult) {
+      showToast("请先运行并排对比后再导出评测报告");
+      return;
+    }
+    const md = exportEvalReportMarkdown({
+      title: state.promptLab.title,
+      systemPrompt: state.promptLab.systemPrompt,
+      userPrompt: state.promptLab.userPrompt,
+      variables: state.promptLab.variables,
+      models,
+      results: compareResults,
+      ratings: compareRatings,
+      winnerModelId: compareWinnerId
+    });
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadFile(`prompt-forge-eval-${stamp}.md`, md, "text/markdown;charset=utf-8");
+    showToast("已导出 Markdown 评测报告");
+  });
+
   $("compare-grid").addEventListener("click", (e) => {
-    const modelId = e.target.dataset?.copyOutput;
-    if (!modelId) return;
-    const res = compareResults.get(modelId);
-    if (res?.text) copyText(res.text, "已复制模型输出");
+    const copyId = e.target.dataset?.copyOutput;
+    if (copyId) {
+      const res = compareResults.get(copyId);
+      if (res?.text) copyText(res.text, "已复制模型输出");
+      return;
+    }
+
+    const rateModel = e.target.dataset?.rateModel;
+    const rateScore = Number(e.target.dataset?.rateScore);
+    if (rateModel && Number.isInteger(rateScore) && rateScore >= 1 && rateScore <= 5) {
+      const current = compareRatings.get(rateModel) || 0;
+      if (current === rateScore) {
+        compareRatings.delete(rateModel);
+      } else {
+        compareRatings.set(rateModel, rateScore);
+      }
+      renderCompareCards();
+      return;
+    }
+
+    const winnerModel = e.target.dataset?.winnerModel;
+    if (winnerModel) {
+      compareWinnerId = compareWinnerId === winnerModel ? null : winnerModel;
+      renderCompareCards();
+      if (compareWinnerId) {
+        const model = state.models.find((m) => m.id === compareWinnerId);
+        showToast(`已将「${model?.name || compareWinnerId}」设为本次胜出`);
+      }
+    }
   });
 
   // Snippet Vault
@@ -1019,29 +1266,97 @@ function bindEvents() {
       if (s) openSnippetForm(s);
     } else if (delId) {
       state.snippets = state.snippets.filter((item) => item.id !== delId);
-      persist();
+      if (!persist().ok) return;
       renderSnippets();
       showToast("已删除片段");
     }
   });
 
   // HTTP / Webhook Tester
+  $("http-env-switcher").addEventListener("click", (e) => {
+    const envKey = e.target.dataset?.httpEnv;
+    if (!envKey || !HTTP_ENV_KEYS.includes(envKey)) return;
+    state.httpClient.activeEnv = envKey;
+    persist();
+    renderHttpEnvBar();
+    showToast(`已切换请求环境：${ENV_LABELS[envKey] || envKey}`);
+  });
+
+  $("http-env-vars-list").addEventListener("input", (e) => {
+    const key = e.target?.dataset?.envVarKey;
+    if (!key) return;
+    const activeKey = HTTP_ENV_KEYS.includes(state.httpClient.activeEnv) ? state.httpClient.activeEnv : "dev";
+    state.httpClient.environments[activeKey][key] = e.target.value;
+    persist();
+  });
+
+  $("http-env-vars-list").addEventListener("click", (e) => {
+    const delKey = e.target?.dataset?.deleteEnvVar;
+    if (!delKey) return;
+    const activeKey = HTTP_ENV_KEYS.includes(state.httpClient.activeEnv) ? state.httpClient.activeEnv : "dev";
+    delete state.httpClient.environments[activeKey][delKey];
+    persist();
+    renderHttpEnvBar();
+  });
+
+  $("http-env-add-btn").addEventListener("click", () => {
+    const keyInput = $("http-env-new-key");
+    const valInput = $("http-env-new-val");
+    const rawKey = keyInput.value.trim();
+    if (!/^[A-Za-z0-9_.-]+$/.test(rawKey)) {
+      showToast("环境变量名仅支持字母、数字、下划线、点或连字符");
+      return;
+    }
+    const activeKey = HTTP_ENV_KEYS.includes(state.httpClient.activeEnv) ? state.httpClient.activeEnv : "dev";
+    state.httpClient.environments[activeKey][rawKey] = valInput.value;
+    persist();
+    keyInput.value = "";
+    valInput.value = "";
+    renderHttpEnvBar();
+    showToast(`已添加环境变量 {{${rawKey}}}`);
+  });
+
+  const handleFormatHttpJson = (minify) => {
+    const bodyEl = $("http-body-input");
+    const res = formatJsonText(bodyEl.value, { minify });
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    bodyEl.value = res.text;
+    state.httpClient.bodyText = res.text;
+    persist();
+    showToast(minify ? "已压缩 Request Body JSON" : "已格式化 Request Body JSON");
+  };
+
+  $("http-format-json-btn").addEventListener("click", () => handleFormatHttpJson(false));
+  $("http-minify-json-btn").addEventListener("click", () => handleFormatHttpJson(true));
+
   $("http-method-select").addEventListener("change", updateHttpBodyVisibility);
   $("http-form").addEventListener("submit", handleHttpSend);
 
   $("http-export-curl-btn").addEventListener("click", () => {
-    const parsed = parseHeadersJson($("http-headers-input").value);
+    const envVars = getActiveHttpEnvVars();
+    const resolvedHeadersRaw = interpolateEnv($("http-headers-input").value, envVars);
+    const resolvedUrl = interpolateEnv($("http-url-input").value.trim(), envVars);
+    const resolvedBody = interpolateEnv($("http-body-input").value, envVars);
+
+    const parsed = parseHeadersJson(resolvedHeadersRaw);
     if (!parsed.ok) {
       showToast(parsed.error);
       return;
     }
-    const curl = buildCurlCommand({
-      method: $("http-method-select").value,
-      url: $("http-url-input").value.trim(),
-      headers: parsed.headers,
-      body: $("http-body-input").value
-    });
-    copyText(curl, "已复制 cURL 命令");
+    try {
+      const curl = buildCurlCommand({
+        method: $("http-method-select").value,
+        url: resolvedUrl,
+        headers: parsed.headers,
+        body: resolvedBody
+      });
+      copyText(curl, "已复制 cURL 命令");
+    } catch (error) {
+      showToast(error.message);
+    }
   });
 
   $("copy-http-body-btn").addEventListener("click", () => {
@@ -1131,7 +1446,7 @@ function bindEvents() {
       if (state.promptLab.selectedModelIds.length === 0) {
         state.promptLab.selectedModelIds = [state.models[0].id];
       }
-      persist();
+      if (!persist().ok) return;
       renderModelProfiles();
       renderModelSelectorChips();
       renderCompareCards();
@@ -1179,7 +1494,7 @@ function bindEvents() {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      if (file.size > MAX_BACKUP_FILE_BYTES) {
+      if (file.size > MAX_BACKUP_BYTES) {
         showToast("备份文件超过 5MB 上限，已拒绝导入");
         return;
       }
@@ -1189,9 +1504,8 @@ function bindEvents() {
         showToast("已取消导入");
         return;
       }
-      state = imported;
-      compareResults.clear();
-      persist({ force: true });
+      if (!persist({ ...imported, _rev: state._rev }).ok) return;
+      clearComparison();
       hydrateAll();
       showToast("已导入明文备份");
     } catch (err) {
@@ -1222,7 +1536,7 @@ function bindEvents() {
     const passInput = $("backup-passphrase-input");
     const pass = passInput.value;
     try {
-      if (file.size > MAX_BACKUP_FILE_BYTES) {
+      if (file.size > MAX_BACKUP_BYTES) {
         showToast("备份文件超过 5MB 上限，已拒绝导入");
         return;
       }
@@ -1232,9 +1546,8 @@ function bindEvents() {
         showToast("已取消导入");
         return;
       }
-      state = imported;
-      compareResults.clear();
-      persist({ force: true });
+      if (!persist({ ...imported, _rev: state._rev }).ok) return;
+      clearComparison();
       hydrateAll();
       showToast("解密并恢复备份成功");
     } catch (err) {
@@ -1246,26 +1559,18 @@ function bindEvents() {
   });
 
   $("reset-all-btn").addEventListener("click", () => {
-    state = createDefaultState();
-    compareResults.clear();
-    persist({ force: true });
+    if (!window.confirm("确定用默认数据覆盖当前模板、片段和模型配置吗？")) return;
+    if (!persist({ ...createDefaultState(), _rev: state._rev }).ok) return;
+    clearComparison();
     hydrateAll();
     showToast("已恢复初始默认数据");
   });
 
   // Cross-tab storage sync notification
   window.addEventListener("storage", (event) => {
-    if (event.key !== STORAGE_KEY) return;
-    let remoteRev = null;
-    try {
-      const parsed = event.newValue ? JSON.parse(event.newValue) : null;
-      if (Number.isInteger(parsed?._rev)) remoteRev = parsed._rev;
-    } catch {
-      // Ignore malformed external storage value
-    }
-    if (remoteRev === null || remoteRev > (state._rev || 0)) {
-      showToast("检测到其他标签页已修改 PromptForge 数据，建议刷新页面同步");
-    }
+    if (event.key !== null && event.key !== STORAGE_KEY) return;
+    storageConflict = true;
+    showToast("检测到其他标签页已修改 PromptForge 数据，请刷新页面同步。");
   });
 
   // Command Palette Interactions
@@ -1276,6 +1581,7 @@ function bindEvents() {
   });
 
   $("palette-search-input").addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       if (paletteItems.length > 0) {
@@ -1310,6 +1616,8 @@ function bindEvents() {
 
   // Global Keyboard Shortcuts
   document.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       openPaletteModal();
@@ -1339,60 +1647,65 @@ function bindEvents() {
       switchView("models");
     }
   });
+
+  // Hash deep-linking
+  window.addEventListener("hashchange", () => {
+    switchView(getViewFromHash(), { updateHash: false });
+  });
 }
 
 /* ==================== Service Worker ==================== */
 function registerServiceWorker() {
-  if (!("serviceWorker" in navigator)) return;
-  window.addEventListener("load", async () => {
-    try {
-      const hadController = Boolean(navigator.serviceWorker.controller);
-      let reloading = false;
-      let pendingSwReload = false;
-      const reg = await navigator.serviceWorker.register("./sw.js");
-      const showUpdate = (worker) => {
-        const notice = $("update-notice");
-        notice.hidden = false;
-        $("reload-sw-btn").onclick = () => {
-          if (activeAbortController) {
-            showToast("当前正在流式生成中，请先停止或等待完成后再刷新更新");
-            return;
-          }
-          if (pendingSwReload) {
-            reloading = true;
-            window.location.reload();
-            return;
-          }
-          worker.postMessage({ type: "SKIP_WAITING" });
-        };
-      };
+  const serviceWorker = navigator.serviceWorker;
+  if (!serviceWorker) return;
+  const notice = $("update-notice");
+  let waiting = null;
+  let previousController = serviceWorker.controller;
+  let updateActivated = false;
+  let reloadRequested = false;
 
-      if (reg.waiting) showUpdate(reg.waiting);
-      reg.addEventListener("updatefound", () => {
-        const next = reg.installing;
-        if (!next) return;
-        next.addEventListener("statechange", () => {
-          if (next.state === "installed" && navigator.serviceWorker.controller) {
-            showUpdate(next);
-          }
-        });
-      });
+  const canReload = () => {
+    if (!activeAbortController) return true;
+    showToast("正在生成，请先停止或等待完成，再刷新更新。");
+    return false;
+  };
 
-      navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (!hadController || reloading) return;
-        if (activeAbortController) {
-          pendingSwReload = true;
-          $("update-notice").hidden = false;
-          showToast("新版本已就绪，请等待当前流式生成结束后点击「立即刷新」");
-          return;
-        }
-        reloading = true;
-        window.location.reload();
-      });
-    } catch {
-      // Ignore SW errors in file:// or restricted previews
+  $("reload-sw-btn").onclick = () => {
+    if (!canReload()) return;
+    if (updateActivated) {
+      window.location.reload();
+    } else if (waiting?.state === "installed") {
+      reloadRequested = true;
+      waiting.postMessage({ type: "SKIP_WAITING" });
     }
+  };
+  serviceWorker.addEventListener("controllerchange", () => {
+    const controller = serviceWorker.controller;
+    const updated = Boolean(controller && previousController && controller !== previousController);
+    previousController = controller;
+    if (!updated) return;
+    waiting = null;
+    updateActivated = true;
+    notice.hidden = false;
+    const shouldReload = reloadRequested;
+    reloadRequested = false;
+    if (shouldReload && canReload()) window.location.reload();
   });
+
+  serviceWorker.register("./sw.js", { updateViaCache: "none" }).then((registration) => {
+    const showWaiting = () => {
+      if (!registration.waiting || !serviceWorker.controller) return;
+      waiting = registration.waiting;
+      updateActivated = false;
+      notice.hidden = false;
+    };
+    const watchInstallation = () => {
+      registration.installing?.addEventListener("statechange", showWaiting);
+    };
+    registration.addEventListener("updatefound", watchInstallation);
+    watchInstallation();
+    showWaiting();
+  }).catch(() => showToast("未能启用离线缓存，请稍后重试。"));
 }
 
 function hydrateAll() {
@@ -1407,4 +1720,5 @@ function hydrateAll() {
 
 bindEvents();
 hydrateAll();
+switchView(getViewFromHash(), { updateHash: false });
 registerServiceWorker();

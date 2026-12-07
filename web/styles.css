@@ -379,6 +379,28 @@ textarea { resize: vertical; line-height: 1.55; }
 .custom-grid label { display: flex; flex-direction: column; gap: 6px; font-size: 0.82rem; color: var(--muted); }
 
 /* System Prompt Details */
+.template-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 14px;
+  border-radius: 14px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.template-bar select {
+  flex: 1 1 200px;
+  padding: 6px 10px;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+.template-bar-actions {
+  flex-shrink: 0;
+  gap: 4px;
+}
+
 .system-details {
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -584,6 +606,64 @@ html[data-theme="dark"] input[type="checkbox"]:checked::after { border-color: #0
 .compare-card.ok {
   border-color: color-mix(in srgb, var(--accent) 42%, transparent);
 }
+.compare-card.winner {
+  border-color: var(--accent-warm);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-warm) 22%, transparent);
+}
+.compare-header-actions {
+  gap: 10px;
+}
+.winner-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--accent-warm) 18%, transparent);
+  color: var(--accent-warm);
+}
+.compare-eval-bar {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.star-rating {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.star-btn {
+  padding: 2px 3px;
+  border: 0;
+  background: transparent;
+  color: var(--border-strong);
+  font-size: 1rem;
+  line-height: 1;
+  border-radius: 6px;
+}
+.star-btn:hover,
+.star-btn.active {
+  color: var(--accent-warm);
+}
+.star-score-label {
+  margin-left: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.73rem;
+  color: var(--muted);
+}
+.winner-toggle-btn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent-warm) 18%, transparent);
+  border-color: var(--accent-warm);
+  color: var(--accent-warm);
+  font-weight: 600;
+}
 .compare-head {
   display: flex;
   align-items: center;
@@ -719,6 +799,45 @@ html[data-theme="dark"] input[type="checkbox"]:checked::after { border-color: #0
 }
 
 /* HTTP Tester */
+.env-switcher {
+  display: inline-flex;
+  gap: 4px;
+}
+.http-env-details {
+  margin-bottom: 12px;
+}
+.env-vars-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.env-var-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 0.42fr) minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+.env-var-row .var-tag {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.env-var-row input {
+  padding: 5px 8px;
+  font-size: 0.8rem;
+  font-family: var(--font-mono);
+}
+.env-add-row {
+  margin-bottom: 0;
+  margin-top: 6px;
+}
+.env-add-row input {
+  padding: 5px 8px;
+  font-size: 0.8rem;
+  font-family: var(--font-mono);
+}
+
 .http-url-row {
   display: grid;
   grid-template-columns: 108px minmax(0, 1fr) auto;

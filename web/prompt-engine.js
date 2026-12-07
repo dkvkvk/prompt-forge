@@ -153,10 +153,33 @@ export function computeLineDiff(beforeText = "", afterText = "") {
  * @param {string} baseUrl
  * @returns {string}
  */
-export function normalizeChatEndpoint(baseUrl) {
-  const clean = String(baseUrl || "https://api.openai.com/v1").trim().replace(/\/+$/, "");
-  if (clean.endsWith("/chat/completions")) return clean;
-  return `${clean}/chat/completions`;
+export function parseHttpUrl(value, { allowUserinfo = false } = {}) {
+  const raw = String(value ?? "").trim();
+  if (!/^https?:\/\//i.test(raw)) throw new Error("请输入完整的 HTTP(S) 地址。");
+  const url = new URL(raw);
+  if (!["http:", "https:"].includes(url.protocol) || (!allowUserinfo && (url.username || url.password))) {
+    throw new Error("仅支持不含内嵌凭证的 HTTP(S) 地址。");
+  }
+  return url;
+}
+
+export function isLocalEndpoint(value) {
+  try {
+    return ["localhost", "127.0.0.1", "[::1]"].includes(parseHttpUrl(value).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeChatEndpoint(baseUrl, { authenticated = false } = {}) {
+  const url = parseHttpUrl(baseUrl || "https://api.openai.com/v1");
+  if (authenticated && url.protocol !== "https:" && !isLocalEndpoint(url.href)) {
+    throw new Error("带 API Key 的远程模型地址必须使用 HTTPS。");
+  }
+  const path = url.pathname.replace(/\/+$/, "");
+  url.pathname = path.endsWith("/chat/completions") ? path : path + "/chat/completions";
+  url.hash = "";
+  return url.href;
 }
 
 /**
@@ -171,7 +194,6 @@ export async function runOpenAICompatibleRequest({
   fetchImpl = globalThis.fetch
 }) {
   const startedAt = performance.now();
-  const endpoint = normalizeChatEndpoint(model.baseUrl);
   const messages = [];
   if (systemPrompt.trim()) {
     messages.push({ role: "system", content: systemPrompt.trim() });
@@ -194,6 +216,7 @@ export async function runOpenAICompatibleRequest({
   };
 
   try {
+    const endpoint = normalizeChatEndpoint(model.baseUrl, { authenticated: Boolean(model.apiKey?.trim()) });
     const response = await fetchImpl(endpoint, {
       method: "POST",
       headers,
@@ -386,4 +409,128 @@ export async function runOfflineDemoComparison({
   });
 
   return Promise.all(tasks);
+}
+
+/**
+ * Export a side-by-side evaluation run as a clean Markdown report.
+ * Includes rendered prompt, variables, model configs, latency, tokens,
+ * 1-5 star ratings, winner badge, and full model responses.
+ * @param {{
+ *   title?: string,
+ *   systemPrompt?: string,
+ *   userPrompt?: string,
+ *   variables?: Record<string, string>,
+ *   models?: Array<object>,
+ *   results?: Map<string, object> | Record<string, object>,
+ *   ratings?: Map<string, number> | Record<string, number>,
+ *   winnerModelId?: string | null,
+ *   exportedAt?: string
+ * }} params
+ * @returns {string}
+ */
+export function exportEvalReportMarkdown({
+  title = "未命名 Prompt",
+  systemPrompt = "",
+  userPrompt = "",
+  variables = {},
+  models = [],
+  results = new Map(),
+  ratings = new Map(),
+  winnerModelId = null,
+  exportedAt = new Date().toISOString()
+} = {}) {
+  const getMapVal = (source, key) => {
+    if (!source) return undefined;
+    if (source instanceof Map) return source.get(key);
+    return source[key];
+  };
+
+  const escapeCell = (val) => String(val ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+  const formatStars = (score) => {
+    const n = Number(score);
+    if (!Number.isInteger(n) || n < 1 || n > 5) return "未评分";
+    return `${"★".repeat(n)}${"☆".repeat(5 - n)} (${n}/5)`;
+  };
+
+  const renderedSystem = renderTemplate(systemPrompt, variables);
+  const renderedUser = renderTemplate(userPrompt, variables);
+  const totalPromptTokens = estimateTokens(`${renderedSystem}\n${renderedUser}`.trim());
+
+  const lines = [
+    `# Prompt 评测报告：${title || "未命名 Prompt"}`,
+    "",
+    `- 导出时间：${exportedAt}`,
+    `- 提示词估算：~${totalPromptTokens} tokens`,
+    `- 参评模型数：${models.length}`,
+    ""
+  ];
+
+  const varEntries = Object.entries(variables || {}).filter(([, v]) => String(v ?? "").length > 0);
+  if (varEntries.length > 0) {
+    lines.push("## 动态变量", "", "| 变量 | 取值 |", "| --- | --- |");
+    for (const [k, v] of varEntries) {
+      lines.push(`| \`{{${escapeCell(k)}}}\` | ${escapeCell(v)} |`);
+    }
+    lines.push("");
+  }
+
+  lines.push("## 渲染后的提示词", "");
+  if (renderedSystem.trim()) {
+    lines.push("### System Prompt", "", "```text", renderedSystem.trim(), "```", "");
+  }
+  lines.push("### User Prompt", "", "```text", renderedUser.trim() || "(空)", "```", "");
+
+  lines.push(
+    "## 模型对比汇总",
+    "",
+    "| 模型 | Model ID | Temperature | 模式/状态 | 耗时 | 估算 Tokens | 评分 | 胜出 |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- |"
+  );
+
+  for (const model of models) {
+    const res = getMapVal(results, model.id);
+    const rating = getMapVal(ratings, model.id);
+    const isWinner = Boolean(winnerModelId && winnerModelId === model.id);
+    const temp = Number.isFinite(Number(model.temperature)) ? Number(model.temperature).toFixed(1) : "0.7";
+    const statusLabel = !res
+      ? "未运行"
+      : !res.ok
+      ? "失败"
+      : res.mode === "demo"
+      ? "离线模拟"
+      : "实时完成";
+    const latency = res?.latencyMs != null ? `${Math.round(Number(res.latencyMs))} ms` : "--";
+    const tokens = res?.tokens != null ? `~${Math.round(Number(res.tokens))}` : "--";
+
+    lines.push(
+      `| ${escapeCell(model.name)} | \`${escapeCell(model.modelId)}\` | ${temp} | ${statusLabel} | ${latency} | ${tokens} | ${formatStars(rating)} | ${isWinner ? "🏆 胜出" : "-"} |`
+    );
+  }
+
+  lines.push("", "## 模型详细输出", "");
+  for (const model of models) {
+    const res = getMapVal(results, model.id);
+    const rating = getMapVal(ratings, model.id);
+    const isWinner = Boolean(winnerModelId && winnerModelId === model.id);
+    const temp = Number.isFinite(Number(model.temperature)) ? Number(model.temperature).toFixed(1) : "0.7";
+    const winnerTag = isWinner ? " 🏆 胜出" : "";
+
+    lines.push(`### ${model.name} (\`${model.modelId}\`, T=${temp})${winnerTag}`, "");
+    const metaParts = [
+      `评分：${formatStars(rating)}`,
+      `耗时：${res?.latencyMs != null ? `${Math.round(Number(res.latencyMs))} ms` : "--"}`,
+      `输出：${res?.chars != null ? `${Math.round(Number(res.chars))} 字` : "--"} / ${res?.tokens != null ? `~${Math.round(Number(res.tokens))} tokens` : "--"}`
+    ];
+    lines.push(`> ${metaParts.join(" · ")}`, "");
+
+    if (!res) {
+      lines.push("_尚未运行评测。_", "");
+    } else if (!res.ok && !res.text) {
+      lines.push(`**错误**：${res.error || "请求失败"}`, "");
+    } else {
+      lines.push(res.text || "(空输出)", "");
+    }
+  }
+
+  return lines.join("\n").trimEnd() + "\n";
 }

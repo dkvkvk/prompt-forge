@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const vm = require("node:vm");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
@@ -364,7 +365,7 @@ test("saveState handles QuotaExceededError and detects cross-tab _rev conflicts"
   // Tab A loads and saves twice
   const tabA = store.createDefaultState();
   const res1 = store.saveState(tabA, mockStorage);
-  assert.deepEqual(res1, { ok: true, rev: 1 });
+  assert.deepEqual(res1, { ok: true, rev: 1, conflict: false, error: null });
   assert.equal(tabA._rev, 1);
 
   // Tab B loads at rev 1
@@ -374,21 +375,22 @@ test("saveState handles QuotaExceededError and detects cross-tab _rev conflicts"
   // Tab A saves again -> rev 2
   tabA.promptLab.title = "Tab A update";
   const res2 = store.saveState(tabA, mockStorage);
-  assert.deepEqual(res2, { ok: true, rev: 2 });
+  assert.deepEqual(res2, { ok: true, rev: 2, conflict: false, error: null });
 
   // Tab B (still at rev 1) tries to save -> must detect cross-tab conflict
   tabB.promptLab.title = "Tab B stale write";
   const conflictRes = store.saveState(tabB, mockStorage);
   assert.equal(conflictRes.ok, false);
   assert.equal(conflictRes.conflict, true);
-  assert.equal(conflictRes.localRev, 1);
-  assert.equal(conflictRes.remoteRev, 2);
+  // A remote storage event can flag a collision even if both tabs wrote the same revision.
+  const equalRev = store.saveState(store.loadState(mockStorage), mockStorage, { conflict: true });
+  assert.equal(equalRev.conflict, true);
   // Stored data must remain Tab A's version
   assert.equal(store.loadState(mockStorage).promptLab.title, "Tab A update");
 
   // Explicit force override succeeds and advances _rev monotonically
   const forcedRes = store.saveState(tabB, mockStorage, { force: true });
-  assert.deepEqual(forcedRes, { ok: true, rev: 3 });
+  assert.deepEqual(forcedRes, { ok: true, rev: 3, conflict: false, error: null });
   assert.equal(store.loadState(mockStorage).promptLab.title, "Tab B stale write");
 
   // QuotaExceededError handling
@@ -411,7 +413,7 @@ test("saveState handles QuotaExceededError and detects cross-tab _rev conflicts"
 test("sw.js caches all web assets, keeps CI revision placeholder, and avoids forced skipWaiting on install", () => {
   const swSource = fs.readFileSync(path.join(WEB_DIR, "sw.js"), "utf8");
   assert.ok(
-    swSource.includes('CACHE_REVISION = "1.0.0-dev"'),
+    swSource.includes('SHELL_REVISION = "1.0.0-dev"'),
     "sw.js must contain 1.0.0-dev placeholder for CI cache busting"
   );
 
@@ -429,4 +431,318 @@ test("sw.js caches all web assets, keeps CI revision placeholder, and avoids for
       `sw.js CORE_ASSETS is missing "./${file}"`
     );
   }
+});
+
+test("Service Worker keeps the active release intact until the waiting release is approved", async () => {
+  const source = fs.readFileSync(path.join(WEB_DIR, "sw.js"), "utf8");
+  const scope = "https://pwa.example.test/project/";
+  const releases = new Map();
+  const caches = {
+    async open(key) {
+      if (!releases.has(key)) releases.set(key, new Map());
+      const entries = releases.get(key);
+      return {
+        async addAll(requests) {
+          const pending = [];
+          for (const request of requests) {
+            assert.equal(request.cache, "reload");
+            if (failInstall && request.url.endsWith("/styles.css")) throw new Error("asset unavailable");
+            pending.push([request.url, request.url]);
+          }
+          for (const [url, response] of pending) entries.set(url, response);
+        },
+        async match(url) { return entries.get(url); },
+      };
+    },
+    async keys() { return [...releases.keys()]; },
+    async delete(key) { return releases.delete(key); },
+  };
+  let failInstall = false;
+  function startWorker(revision) {
+    const handlers = new Map();
+    const lifecycle = { skipCalls: 0, claimCalls: 0 };
+    const self = {
+      registration: { scope },
+      addEventListener(type, handler) { handlers.set(type, handler); },
+      async skipWaiting() { lifecycle.skipCalls++; },
+      clients: { async claim() { lifecycle.claimCalls++; } },
+    };
+    vm.runInNewContext(source.replace("1.0.0-dev", revision), { self, caches, Request, URL,
+      fetch: () => { throw new Error("unexpected offline network request"); } });
+    function emit(type, event = {}) {
+      let work;
+      handlers.get(type)({ ...event, waitUntil(p) { work = p; }, respondWith(p) { work = p; } });
+      return work;
+    }
+    return { emit, lifecycle };
+  }
+  const live = startWorker("old-release");
+  await live.emit("install");
+  await live.emit("activate");
+  const request = { url: scope, mode: "navigate", method: "GET" };
+  const oldKey = [...releases.keys()][0];
+  const oldIndex = scope + "index.html";
+  releases.get(oldKey).set(oldIndex, "old release");
+  const next = startWorker("new-release");
+  failInstall = true;
+  await assert.rejects(next.emit("install"), /asset unavailable/);
+  assert.equal(await live.emit("fetch", { request }), "old release");
+  assert.equal(next.lifecycle.skipCalls, 0);
+  failInstall = false;
+  await next.emit("install");
+  assert.equal(next.lifecycle.skipCalls, 0);
+  assert.equal(next.lifecycle.claimCalls, 0);
+  assert.equal(await live.emit("fetch", { request }), "old release");
+  assert.equal(next.emit("fetch", { request: { url: scope + "api/private", method: "GET" } }), undefined);
+  next.emit("message", { data: { type: "unrelated" } });
+  assert.equal(next.lifecycle.skipCalls, 0);
+  await next.emit("message", { data: { type: "SKIP_WAITING" } });
+  assert.equal(next.lifecycle.skipCalls, 1);
+  await next.emit("activate");
+  assert.equal(next.lifecycle.claimCalls, 1);
+  assert.equal(releases.has(oldKey), false);
+  assert.equal(await next.emit("fetch", { request }), oldIndex);
+});
+
+test("A Service Worker update never reloads an unconfirmed tab", async () => {
+  const source = fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8");
+  const register = source.match(/^([ \t]*)function registerServiceWorker\(\) \{[\s\S]*?^\1\}/m);
+  assert.ok(register);
+  async function tab(controller = {}) {
+    const events = new Map();
+    const notice = { hidden: true };
+    const button = {};
+    const stats = { requests: 0, reloads: 0 };
+    const waiting = { state: "installed", postMessage(message) { if (message.type === "SKIP_WAITING") stats.requests++; } };
+    const registration = { waiting, addEventListener() {} };
+    const serviceWorker = {
+      controller,
+      register: async () => registration,
+      addEventListener(type, listener) { events.set(type, listener); }
+    };
+    const context = {
+      navigator: { serviceWorker },
+      window: { location: { reload() { stats.reloads++; } } },
+      $: (id) => ({ "update-notice": notice, "reload-sw-btn": button })[id],
+      showToast() {}, toast() {}, isEditMode: false, activeAbortController: null, timer: { running: false, pausedMs: null },
+    };
+    vm.runInNewContext(register[0] + "\nregisterServiceWorker();", context);
+    await Promise.resolve();
+    function activate() { serviceWorker.controller = {}; events.get("controllerchange")(); }
+    return { activate, button, context, notice, stats };
+  }
+  const first = await tab(null);
+  first.activate();
+  assert.equal(first.notice.hidden, true);
+  assert.equal(first.stats.reloads, 0);
+  const other = await tab();
+  other.activate();
+  assert.equal(other.notice.hidden, false);
+  assert.equal(other.stats.reloads, 0);
+  const local = await tab();
+  const setBusy = (flag) => {
+    local.context.isEditMode = flag;
+    local.context.activeAbortController = flag ? {} : null;
+    local.context.timer.running = flag;
+  };
+  setBusy(true);
+  local.button.onclick();
+  assert.equal(local.stats.requests, 0);
+  setBusy(false);
+  local.button.onclick();
+  assert.equal(local.stats.requests, 1);
+  setBusy(true);
+  local.activate();
+  assert.equal(local.stats.reloads, 0);
+  setBusy(false);
+  local.button.onclick();
+  assert.equal(local.stats.reloads, 1);
+});
+
+test("Plaintext backup redacts query credentials and malformed header drafts", async () => {
+  const { store } = await loadModules();
+  const state = store.createDefaultState();
+  state.models[0].baseUrl = "https://example.test/v1?api-version=2026-01-01&api_key=fixture-key";
+  state.httpClient.url = "https://example.test/hooks?access_token=fixture-token&event=ready";
+  state.httpClient.headersText = "invalid header draft fixture-header";
+  const text = store.exportPlainBackup(state);
+  assert.doesNotMatch(text, /fixture-(key|token|header)/);
+  assert.match(text, /api-version=2026-01-01/);
+  assert.match(text, /event=ready/);
+  assert.equal(store.importPlainBackup(text).httpClient.headersText, "{}");
+});
+
+test("Network and cURL paths enforce HTTP(S) URLs and preserve model query parameters", async () => {
+  const { httpUtils, promptEngine } = await loadModules();
+  assert.equal(promptEngine.normalizeChatEndpoint("https://example.test/v1?version=1"),
+    "https://example.test/v1/chat/completions?version=1");
+  assert.equal(promptEngine.isLocalEndpoint("http://localhost.example.test/v1"), false);
+  assert.equal(promptEngine.isLocalEndpoint("http://[::1]:8000/v1"), true);
+  assert.throws(() => httpUtils.buildCurlCommand({ url: "file:///example.txt" }), /HTTP/);
+  assert.match(httpUtils.buildCurlCommand({ url: "https://example.test/" }), /--url/);
+  let fetchCalls = 0;
+  const fetchImpl = async () => { fetchCalls++; };
+  const invalidRequest = await httpUtils.executeHttpRequest({ url: "file:///example.txt", fetchImpl });
+  const insecureModel = await promptEngine.runOpenAICompatibleRequest({
+    model: { baseUrl: "http://example.test/v1", apiKey: "fixture" }, fetchImpl
+  });
+  assert.equal(invalidRequest.ok, false);
+  assert.equal(insecureModel.ok, false);
+  assert.equal(fetchCalls, 0);
+});
+
+test("v2.0 multi-template prompt library supports 3 built-in templates, CRUD, and v1 migration", async () => {
+  const { store, promptEngine } = await loadModules();
+
+  // Default v2 state ships with 3 developer templates
+  const state = store.createDefaultState();
+  assert.equal(state.promptLab.templates.length, 3);
+  assert.equal(state.promptLab.activeTemplateId, "tpl_arch_review");
+  assert.equal(state.promptLab.templates[0].title, "代码架构与边界审阅模板");
+  assert.equal(state.promptLab.templates[1].title, "SQL 慢查询与索引诊断");
+  assert.equal(state.promptLab.templates[2].title, "技术文档 / PR 变更精炼总结");
+
+  // Verify SQL & PR template variables are cleanly extracted
+  const sqlVars = promptEngine.extractVariables(
+    state.promptLab.templates[1].systemPrompt,
+    state.promptLab.templates[1].userPrompt
+  );
+  assert.deepEqual(sqlVars, ["dialect", "schema", "query"]);
+  const prVars = promptEngine.extractVariables(
+    state.promptLab.templates[2].systemPrompt,
+    state.promptLab.templates[2].userPrompt
+  );
+  assert.deepEqual(prVars, ["audience", "diff"]);
+
+  // Switch template isolates systemPrompt, userPrompt, variables, snapshots
+  const switched = store.switchPromptTemplate(state.promptLab, "tpl_sql_perf");
+  assert.equal(switched.id, "tpl_sql_perf");
+  assert.equal(state.promptLab.title, "SQL 慢查询与索引诊断");
+  assert.equal(state.promptLab.variables.dialect, "PostgreSQL 16");
+
+  // Create & duplicate template
+  const created = store.createPromptTemplate(state.promptLab, {
+    title: "API 契约测试生成器",
+    userPrompt: "针对 {{endpoint}} 生成边界测试"
+  });
+  assert.equal(state.promptLab.templates.length, 4);
+  assert.equal(state.promptLab.activeTemplateId, created.id);
+
+  const dup = store.duplicatePromptTemplate(state.promptLab, created.id);
+  assert.equal(state.promptLab.templates.length, 5);
+  assert.equal(dup.title, "API 契约测试生成器（副本）");
+  assert.notEqual(dup.id, created.id);
+
+  // Delete template
+  const delRes = store.deletePromptTemplate(state.promptLab, dup.id);
+  assert.equal(delRes.ok, true);
+  assert.equal(state.promptLab.templates.length, 4);
+
+  // Backward-compatible migration from v1 saved state (no templates array)
+  const v1Raw = {
+    schemaVersion: 1,
+    promptLab: {
+      title: "用户自定义 v1 模板",
+      systemPrompt: "v1 system",
+      userPrompt: "Hello {{name}}",
+      variables: { name: "World" },
+      snapshots: []
+    },
+    models: store.createDefaultModels(),
+    snippets: store.createDefaultSnippets()
+  };
+  const validation = store.validateBackupPayload(v1Raw);
+  assert.equal(validation.ok, true);
+  assert.equal(validation.state.promptLab.templates.length, 3);
+  assert.equal(validation.state.promptLab.title, "用户自定义 v1 模板");
+  assert.equal(validation.state.promptLab.templates[0].title, "用户自定义 v1 模板");
+  assert.equal(validation.state.promptLab.templates[1].title, "SQL 慢查询与索引诊断");
+  assert.equal(validation.state.promptLab.templates[2].title, "技术文档 / PR 变更精炼总结");
+});
+
+test("v2.0 exportEvalReportMarkdown formats prompt, metrics, ratings, winner badge, and responses", async () => {
+  const { promptEngine, store } = await loadModules();
+  const models = store.createDefaultModels().slice(0, 2);
+  const demoResults = await promptEngine.runOfflineDemoComparison({
+    models,
+    systemPrompt: "Be concise.",
+    userPrompt: "Review {{service}} latency",
+    delayMs: 0
+  });
+  const resultsMap = new Map(demoResults.map((r) => [r.modelId, r]));
+  const ratingsMap = new Map([
+    [models[0].id, 5],
+    [models[1].id, 3]
+  ]);
+
+  const md = promptEngine.exportEvalReportMarkdown({
+    title: "延迟审阅评测",
+    systemPrompt: "Be concise.",
+    userPrompt: "Review {{service}} latency",
+    variables: { service: "billing-api" },
+    models,
+    results: resultsMap,
+    ratings: ratingsMap,
+    winnerModelId: models[0].id,
+    exportedAt: "2026-12-07T12:00:00.000Z"
+  });
+
+  assert.match(md, /# Prompt 评测报告：延迟审阅评测/);
+  assert.match(md, /Review billing-api latency/);
+  assert.match(md, /★★★★★ \(5\/5\)/);
+  assert.match(md, /★★★☆☆ \(3\/5\)/);
+  assert.match(md, /🏆 胜出/);
+  assert.match(md, /DeepSeek Chat/);
+  assert.match(md, /GPT-4o Mini/);
+  assert.match(md, /ms/);
+  assert.ok(md.includes(demoResults[0].text), "Report must include full response text for model 0");
+  assert.ok(md.includes(demoResults[1].text), "Report must include full response text for model 1");
+});
+
+test("v2.0 HTTP environment interpolation, JSON formatter, and plaintext backup secret redaction", async () => {
+  const { httpUtils, store } = await loadModules();
+
+  const envVars = { BASE_URL: "https://staging.api.test", API_VERSION: "v2" };
+  assert.equal(
+    httpUtils.interpolateEnv("{{BASE_URL}}/{{API_VERSION}}/hooks/{{UNKNOWN}}", envVars),
+    "https://staging.api.test/v2/hooks/{{UNKNOWN}}"
+  );
+  assert.equal(
+    httpUtils.interpolateEnv('{"X-Ver":"{{API_VERSION}}"}', envVars),
+    '{"X-Ver":"v2"}'
+  );
+
+  // JSON format & minify
+  const pretty = httpUtils.formatJsonText('{"b":2,"a":[1,2]}');
+  assert.equal(pretty.ok, true);
+  assert.equal(pretty.text, '{\n  "b": 2,\n  "a": [\n    1,\n    2\n  ]\n}');
+
+  const minified = httpUtils.formatJsonText(pretty.text, { minify: true });
+  assert.equal(minified.ok, true);
+  assert.equal(minified.text, '{"b":2,"a":[1,2]}');
+
+  const invalidJson = httpUtils.formatJsonText("{broken");
+  assert.equal(invalidJson.ok, false);
+  assert.match(invalidJson.error, /JSON 格式无效/);
+
+  // Plaintext backup must strip sensitive environment variables and embedded URL credentials
+  const state = store.createDefaultState();
+  state.httpClient.activeEnv = "prod";
+  state.httpClient.url = "{{BASE_URL}}/webhooks?token=leak-query-tok&event=ok";
+  state.httpClient.environments.prod.BASE_URL = "https://admin:prodpass@api.prod.test";
+  state.httpClient.environments.prod.API_KEY = "sk-prod-env-secret";
+  state.httpClient.environments.prod.AUTH_TOKEN = "bearer-prod-secret";
+  state.httpClient.environments.prod.REGION = "us-east-1";
+
+  const exported = store.exportPlainBackup(state);
+  for (const secret of ["prodpass", "sk-prod-env-secret", "bearer-prod-secret", "leak-query-tok"]) {
+    assert.ok(!exported.includes(secret), `Plaintext backup leaked env secret: ${secret}`);
+  }
+  const reimported = store.importPlainBackup(exported);
+  assert.equal(reimported.httpClient.activeEnv, "prod");
+  assert.equal(reimported.httpClient.environments.prod.BASE_URL, "https://api.prod.test/");
+  assert.equal(reimported.httpClient.environments.prod.API_KEY, "");
+  assert.equal(reimported.httpClient.environments.prod.AUTH_TOKEN, "");
+  assert.equal(reimported.httpClient.environments.prod.REGION, "us-east-1");
+  assert.equal(reimported.httpClient.url, "{{BASE_URL}}/webhooks?event=ok");
 });

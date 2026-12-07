@@ -2,7 +2,6 @@ name: PromptForge CI
 
 on:
   push:
-    branches: ["main"]
   pull_request:
 
 permissions:
@@ -26,4 +25,4 @@ jobs:
           node -e "JSON.parse(require('fs').readFileSync('web/manifest.webmanifest', 'utf8'))"
 
       - name: Run unit & regression tests
-        run: node --test scripts/check-prompt-forge.cjs
+        run: node --test scripts/*.cjs

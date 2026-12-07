@@ -3,7 +3,54 @@
  * Zero-dependency header parser, shell-safe cURL generator, and fetch runner.
  */
 
-import { normalizeChatEndpoint } from "./prompt-engine.js";
+import { normalizeChatEndpoint, parseHttpUrl } from "./prompt-engine.js";
+
+const ENV_VAR_REGEX = /\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g;
+
+/**
+ * Interpolate {{ENV_VAR}} placeholders in text (URL, Headers, Body) using environment variables.
+ * Unmatched placeholders remain untouched so users can spot missing variables.
+ * @param {string} text
+ * @param {Record<string, string>} [envVars]
+ * @returns {string}
+ */
+export function interpolateEnv(text, envVars = {}) {
+  if (typeof text !== "string" || !text) return "";
+  if (!envVars || typeof envVars !== "object") return text;
+  return text.replace(ENV_VAR_REGEX, (full, rawKey) => {
+    const key = rawKey.trim();
+    if (Object.prototype.hasOwnProperty.call(envVars, key) && envVars[key] !== undefined && envVars[key] !== null) {
+      return String(envVars[key]);
+    }
+    return full;
+  });
+}
+
+/**
+ * Format (pretty-print) or minify a JSON string for the HTTP Request Body editor.
+ * @param {string} raw
+ * @param {{ minify?: boolean }} [options]
+ * @returns {{ ok: boolean, text: string, error?: string }}
+ */
+export function formatJsonText(raw, { minify = false } = {}) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) {
+    return { ok: false, text: String(raw ?? ""), error: "Body 为空，无法格式化 JSON" };
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    return {
+      ok: true,
+      text: minify ? JSON.stringify(parsed) : JSON.stringify(parsed, null, 2)
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      text: String(raw ?? ""),
+      error: `JSON 格式无效：${err.message}`
+    };
+  }
+}
 
 /**
  * Escape a string for safe inclusion inside single-quoted POSIX shell arguments.
@@ -48,13 +95,14 @@ export function parseHeadersJson(raw) {
  */
 export function buildCurlCommand({ method = "GET", url = "", headers = {}, body = "" }) {
   const upper = String(method || "GET").toUpperCase();
-  const targetUrl = String(url || "").trim();
+  const targetUrl = parseHttpUrl(url).href;
   const parts = ["curl", "-i"];
 
   if (upper !== "GET") {
+    if (!/^[A-Z]+$/.test(upper)) throw new Error("无效的 HTTP 方法。");
     parts.push("-X", upper);
   }
-  parts.push(shellQuote(targetUrl));
+  parts.push("--url", shellQuote(targetUrl));
 
   for (const [key, val] of Object.entries(headers || {})) {
     if (!key.trim()) continue;
@@ -74,7 +122,7 @@ export function buildCurlCommand({ method = "GET", url = "", headers = {}, body 
  * Masks API key by default unless includeKey is explicitly true.
  */
 export function buildChatCompletionCurl({ model, systemPrompt = "", userPrompt = "", includeKey = false }) {
-  const endpoint = normalizeChatEndpoint(model?.baseUrl);
+  const endpoint = normalizeChatEndpoint(model?.baseUrl, { authenticated: true });
   const messages = [];
   if (systemPrompt.trim()) {
     messages.push({ role: "system", content: systemPrompt.trim() });
@@ -133,7 +181,7 @@ export async function executeHttpRequest({
       init.body = body;
     }
 
-    const res = await fetchImpl(targetUrl, init);
+    const res = await fetchImpl(parseHttpUrl(targetUrl).href, init);
     const rawText = await res.text();
     const latencyMs = Math.round(performance.now() - startedAt);
 

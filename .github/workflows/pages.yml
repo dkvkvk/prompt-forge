@@ -36,7 +36,7 @@ jobs:
           node -e "JSON.parse(require('fs').readFileSync('web/manifest.webmanifest', 'utf8'))"
 
       - name: Run unit tests
-        run: node --test scripts/check-prompt-forge.cjs
+        run: node --test scripts/*.cjs
 
       - name: Stamp service worker revision
         run: |
@@ -45,7 +45,9 @@ jobs:
             const crypto = require("crypto");
             const hash = crypto.createHash("sha256");
             for (const f of fs.readdirSync("web").sort()) {
-              if (f !== "sw.js") hash.update(fs.readFileSync("web/" + f));
+              const asset = fs.readFileSync("web/" + f);
+              hash.update(f + "\0" + asset.length + "\0");
+              hash.update(asset);
             }
             const rev = hash.digest("hex");
             const sw = fs.readFileSync("web/sw.js", "utf8").replace("1.0.0-dev", rev);

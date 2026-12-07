@@ -121,6 +121,16 @@
               </div>
             </div>
 
+            <!-- Multi-Template Library Bar -->
+            <div class="template-bar" role="region" aria-label="Prompt 模板切换与管理">
+              <select id="prompt-template-select" aria-label="选择 Prompt 模板"></select>
+              <div class="row template-bar-actions">
+                <button class="btn-secondary btn-sm" type="button" id="new-template-btn">+ 新建</button>
+                <button class="btn-quiet btn-sm" type="button" id="duplicate-template-btn">复制</button>
+                <button class="btn-quiet btn-sm danger-text" type="button" id="delete-template-btn">删除</button>
+              </div>
+            </div>
+
             <div class="field-stack">
               <label class="field-label">
                 <span>模板标题</span>
@@ -219,7 +229,12 @@
               <p class="eyebrow">SIDE-BY-SIDE A/B</p>
               <h2 class="panel-title">多模型并排对比</h2>
             </div>
-            <div id="model-selector-chips" class="row" role="group" aria-label="选择参与对比的模型（最多 3 个）"></div>
+            <div class="row compare-header-actions">
+              <div id="model-selector-chips" class="row" role="group" aria-label="选择参与对比的模型（最多 3 个）"></div>
+              <button class="btn-secondary btn-sm" type="button" id="export-eval-md-btn" title="将本次提示词、参数、评分、胜出标记与完整模型回复导出为 Markdown">
+                导出评测报告 .md
+              </button>
+            </div>
           </div>
 
           <div id="compare-grid" class="compare-grid"></div>
@@ -305,10 +320,27 @@
               <p class="eyebrow">HTTP &amp; WEBHOOK</p>
               <h2 class="panel-title">轻量接口调试器</h2>
             </div>
-            <button class="btn-secondary btn-sm" type="button" id="http-export-curl-btn">
-              导出 cURL
-            </button>
+            <div class="row">
+              <div id="http-env-switcher" class="env-switcher" role="group" aria-label="切换请求环境">
+                <button class="btn-chip" type="button" data-http-env="dev" aria-pressed="true">Dev</button>
+                <button class="btn-chip" type="button" data-http-env="staging" aria-pressed="false">Staging</button>
+                <button class="btn-chip" type="button" data-http-env="prod" aria-pressed="false">Prod</button>
+              </div>
+              <button class="btn-secondary btn-sm" type="button" id="http-export-curl-btn">
+                导出 cURL
+              </button>
+            </div>
           </div>
+
+          <details class="system-details http-env-details">
+            <summary id="http-env-summary">环境变量（Dev · 支持在 URL / Headers / Body 中使用 <code>{{VAR}}</code>）</summary>
+            <div id="http-env-vars-list" class="env-vars-list"></div>
+            <div class="inline-form env-add-row">
+              <input type="text" id="http-env-new-key" placeholder="变量名（如 BASE_URL）" />
+              <input type="text" id="http-env-new-val" placeholder="变量值" />
+              <button class="btn-secondary btn-sm" type="button" id="http-env-add-btn">+ 添加</button>
+            </div>
+          </details>
 
           <form id="http-form" class="field-stack">
             <div class="http-url-row">
@@ -322,14 +354,14 @@
               <input
                 type="text"
                 id="http-url-input"
-                placeholder="https://httpbin.org/post"
+                placeholder="{{BASE_URL}}/post"
                 required
               />
               <button class="btn-primary" type="submit" id="http-send-btn">发送</button>
             </div>
 
             <label class="field-label">
-              <span>Headers (JSON)</span>
+              <span>Headers (JSON · 支持 <code>{{ENV_VAR}}</code>)</span>
               <textarea
                 id="http-headers-input"
                 class="code-area"
@@ -339,7 +371,13 @@
             </label>
 
             <label class="field-label" id="http-body-wrap">
-              <span>Request Body</span>
+              <span class="label-between">
+                <span>Request Body</span>
+                <span class="row">
+                  <button class="btn-quiet btn-sm" type="button" id="http-format-json-btn">格式化 JSON</button>
+                  <button class="btn-quiet btn-sm" type="button" id="http-minify-json-btn">压缩 JSON</button>
+                </span>
+              </span>
               <textarea
                 id="http-body-input"
                 class="code-area"

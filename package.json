@@ -1,6 +1,6 @@
 {
   "name": "prompt-forge",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "码坊 · PromptForge — Local-first developer Prompt A/B lab, code snippet vault & REST/Webhook tester PWA",
